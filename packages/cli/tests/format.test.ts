@@ -129,3 +129,9 @@ describe("prettyEvent with a looked-up name", () => {
     expect(line(null)).toContain(`  ${"0x1".padEnd(11)}  {`);
   });
 });
+
+describe("prettyEvent with a view result", () => {
+  it("appends the state after the payload", () => {
+    expect(prettyEvent(ev({ state: ["5", true] }))).toEndWith('{"amount":"100"}  ["5",true]');
+  });
+});

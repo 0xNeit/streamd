@@ -2,6 +2,7 @@ import type { StreamdClient, StreamdEvent } from "@streamd/core";
 import type { TailOptions } from "./args.js";
 import { readCursor, writeCursor } from "./cursor-file.js";
 import { filterPredicate } from "./filter.js";
+import { viewRequest } from "./view.js";
 import { formatEvent, message, prettyEvent } from "./format.js";
 
 export interface TailIO {
@@ -137,6 +138,7 @@ function openTailStream(options: TailOptions, parsed: ParsedTailCursor, io: Tail
     ...(pollInterval !== undefined && { pollInterval }),
     ...(decode !== undefined && { decode }),
     ...(options.withNames && { withNames: true }),
+    ...(options.view !== undefined && { withState: viewRequest(options.view) }),
     ...(filter !== undefined && { where: filterPredicate(filter) }),
     signal: io.signal,
     onError: report,

@@ -2487,3 +2487,25 @@ describe("parseCommand --with-names", () => {
     expect(() => parseCommand(["forward", "--to", "http://h", "--with-names", TYPE])).toThrow();
   });
 });
+
+describe("parseCommand --view", () => {
+  const calls: Record<string, string[]> = { tail: [TYPE], query: ["--from-version", "1", TYPE], watch: ["0x1"], transfers: [] };
+  const view = (command: string, ...extra: string[]) => (parseCommand([command, ...extra, ...calls[command]!]) as { options: { view?: unknown } }).options.view;
+
+  it.each(Object.keys(calls))("is taken by %s, off by default, and refused on Sui", (command) => {
+    expect(view(command)).toBeUndefined();
+    expect(view(command, "--view", "0x1::coin::balance", "--type-arg", "0x1::aptos_coin::AptosCoin", "--arg", "sender", "--arg", "u8:3")).toEqual({
+      function: "0x1::coin::balance",
+      typeArguments: ["0x1::aptos_coin::AptosCoin"],
+      args: [{ from: "sender" }, { from: "literal", value: 3 }],
+    });
+    expect(() => view(command, "--view", "0x1::coin::balance", "--chain", "sui")).toThrow(/--view is not available with --chain sui|--chain sui/);
+  });
+
+  it("needs --view for its arguments, and is not a flag of forward", () => {
+    expect(() => view("tail", "--arg", "sender")).toThrow(/--arg needs --view/);
+    expect(() => view("tail", "--type-arg", "u8")).toThrow(/--type-arg needs --view/);
+    expect(() => view("tail", "--view", "coin::balance")).toThrow(/--view must be/);
+    expect(() => parseCommand(["forward", "--to", "http://h", "--view", "0x1::a::b", TYPE])).toThrow();
+  });
+});

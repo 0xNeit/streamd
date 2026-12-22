@@ -2,6 +2,7 @@ import type { StreamdClient, StreamdEvent, Watch } from "@streamd/core";
 import type { WatchCommandOptions } from "./args.js";
 import { readCursor, writeCursor } from "./cursor-file.js";
 import { filterPredicate } from "./filter.js";
+import { viewRequest } from "./view.js";
 import { formatEvent, message } from "./format.js";
 
 export interface WatchIO {
@@ -119,6 +120,7 @@ export function runWatch(options: WatchCommandOptions, io: WatchIO): Promise<num
         ...(pollInterval !== undefined && { pollInterval }),
         ...(decode !== undefined && { decode }),
         ...(options.withNames && { withNames: true }),
+        ...(options.view !== undefined && { withState: viewRequest(options.view) }),
         ...(filter !== undefined && { where: filterPredicate(filter) }),
         onError: (err) => {
           report(err);
