@@ -29,5 +29,8 @@
   "dependencies": {
     "@streamd/core": "workspace:*"
   },
+  "devDependencies": {
+    "ajv": "^8.17.1"
+  },
   "license": "MIT"
 }

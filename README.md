@@ -7074,6 +7074,21 @@ already through `decode` passes. Extra fields pass, so an upgraded module's new 
 break old checks, and values of a type parameter are not checked. It checks shape, not
 identity: two event types with the same fields pass each other's check.
 
+`--json-schema` writes a JSON Schema (2020-12) instead, for validating events in any language:
+
+```sh
+streamd codegen --json-schema --out events.schema.json 0x1::fungible_asset
+streamd tail 0x1::fungible_asset::Deposit   # each line validates against events.schema.json
+```
+
+The document matches one event line: its `type` picks the schema of its `data`. Each type is also a
+definition, `#/$defs/Deposit`, under the name the TypeScript would have. Integers up to 32 bits are
+bounded integers and wider ones decimal strings, addresses, bytes and options are in the chain's own
+form, extra fields pass, and type arguments are not checked. Payloads of a resource's legacy event
+handles are included. It works with `--check`, `--watch` and `--chain sui`, and cannot be combined
+with `--validators`, `--arbitraries` or `--sql`. In code it is `generateJsonSchema` from
+`@streamd/codegen`.
+
 `--arbitraries` also writes an `arbitrary<Type>(rng)` generator for every generated type,
 returning a random value in the JSON form the node reports, with no dependencies. Use them to
 fill a `MemoryAdapter` with thousands of valid events for a property test:
@@ -7263,6 +7278,7 @@ repeated failures or a regeneration fails.
 | `--check` | compare with the `--out` file instead of writing it |
 | `--watch` | keep the `--out` file current as packages are published at the addresses |
 | `--validators`, `--arbitraries` | also write runtime checks, random payload generators |
+| `--json-schema` | write a JSON Schema of the events instead of TypeScript |
 | `--sql <sqlite\|postgres>` | also write a table per event type and its DDL |
 | `--chain <aptos\|sui>` | the chain to read (default `aptos`); see below |
 

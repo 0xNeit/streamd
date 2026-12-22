@@ -488,6 +488,11 @@ describe("parseCommand codegen", () => {
       command: "codegen",
       options: { modules: [{ address: ADDR }], network: "mainnet", out: "events.ts", sql: "postgres", check: true },
     });
+    expect(parseCommand(["codegen", "--json-schema", "--check", "--out", "e.json", "0x1"])).toMatchObject({ options: { jsonSchema: true, check: true } });
+    expect(parseCommand(["codegen", "--chain", "sui", "--json-schema", "0x2::kiosk"])).toMatchObject({ options: { jsonSchema: true } });
+    for (const other of [["--validators"], ["--arbitraries"], ["--sql", "sqlite"]]) {
+      expect(() => parseCommand(["codegen", "--json-schema", ...other, "0x1"])).toThrow(`cannot be combined with ${other[0]}`);
+    }
     expect(() => parseCommand(["codegen", "--sql", "mysql", "0x1"])).toThrow("--sql must be sqlite or postgres: mysql");
     expect(() => parseCommand(["codegen", "--sql", "0x1"])).toThrow(UsageError);
   });

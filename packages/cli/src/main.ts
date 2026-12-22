@@ -61,7 +61,7 @@ import { checkGenerated } from "./codegen-check.js";
 import { runCodegenWatch } from "./codegen-watch.js";
 import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
-import { generateEventTypes } from "@streamd/codegen";
+import { generateEventTypes, generateJsonSchema } from "@streamd/codegen";
 import { MemoryAdapter, StreamdClient } from "@streamd/core";
 import type { CachingAdapterOptions } from "@streamd/core";
 import { GatewayAdapter } from "@streamd/gateway";
@@ -693,17 +693,17 @@ async function monitor(options: MonitorOptions): Promise<number> {
 
 type Generate = (extra?: GenerateOptions) => Promise<string>;
 
-/** `generateEventTypes` over `modules`, read from the endpoint's chain. */
-async function generator(endpoint: Endpoint, modules: ModuleRef[]): Promise<Generate> {
+/** `generate` over `modules`, read from the endpoint's chain. */
+async function generator(endpoint: Endpoint, modules: ModuleRef[], generate = generateEventTypes): Promise<Generate> {
   if (endpoint.chain !== "sui") {
     const { load, list } = aptosCodegenLoader(aptosConfig(endpoint));
-    return (extra) => generateEventTypes(modules, load, { ...extra, list });
+    return (extra) => generate(modules, load, { ...extra, list });
   }
   const [{ SuiGrpcClient }, { networks: suiNetworks }] = await loadSui();
   const preset = suiNetworks[endpoint.network as SuiNetworkPreset["network"]];
   const grpc = new SuiGrpcClient({ ...preset, ...(endpoint.nodeUrl !== undefined && { baseUrl: endpoint.nodeUrl }) });
   const { targets, load } = suiCodegen(grpc.movePackageService);
-  return async (extra) => generateEventTypes(await targets(modules), load, { ...extra, dialect: SUI_DIALECT });
+  return async (extra) => generate(await targets(modules), load, { ...extra, dialect: SUI_DIALECT });
 }
 
 async function write(options: CodegenOptions, source: string): Promise<number> {
@@ -719,7 +719,7 @@ async function write(options: CodegenOptions, source: string): Promise<number> {
 }
 
 async function codegen(options: CodegenOptions): Promise<number> {
-  const from = await generator(options, options.modules);
+  const from = await generator(options, options.modules, options.jsonSchema ? generateJsonSchema : generateEventTypes);
   const generate = () =>
     from({
       validators: options.validators === true,
