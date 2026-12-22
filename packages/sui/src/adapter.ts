@@ -65,6 +65,32 @@ interface ReceivedTransaction extends Position {
 /** An `EventPage` of transfer records. */
 export type TransferPage = Omit<EventPage, "events"> & { events: StreamdEvent<Transfer>[] };
 
+/** One transaction that affected an address, as `SuiAdapter.fetchActivity` reads it. */
+export interface SuiAccountTransaction {
+  version: bigint;
+  /** The base58 digest. */
+  transactionHash?: string;
+  /** In long form. */
+  sender?: string;
+  /** Microseconds since the Unix epoch. */
+  timestamp?: bigint;
+  /** The PTB's one `MoveCall`; absent when it has none or several. */
+  entryFunction?: EntryFunctionCall;
+  /** Every event, in `eventIndex` order. */
+  events: StreamdEvent[];
+  /** The transfers the address sent or received, paired as `fetchTransfers` pairs them. */
+  transfers: StreamdEvent<Transfer>[];
+}
+
+/**
+ * A page of records, one per transaction that affected an address: `data` is
+ * the transaction, `eventIndex` 0 and `type` `0x2::tx_context::TxContext`, as
+ * a transaction may have no event to take either from.
+ */
+export type SuiAccountPage = Omit<EventPage, "events"> & { events: StreamdEvent<SuiAccountTransaction>[] };
+
+const ACTIVITY_TYPE = normalizeStructTag("0x2::tx_context::TxContext");
+
 /** The bounds and paging every `List*` query takes. */
 interface QueryBounds {
   startCheckpoint?: bigint;
@@ -215,6 +241,7 @@ const OBJECT_FIELDS = [
   ...["object_id", "version", "object_type", "json"].map((f) => `objects.objects.${f}`),
 ];
 const RECEIVED_FIELDS = ["digest", "checkpoint", "transaction_index", "timestamp", ...["event_type", "package_id", "module", "sender", "json"].map((f) => `events.events.${f}`), ...CALL_FIELDS.map((f) => `transaction.${f}`)];
+const ACTIVITY_FIELDS = [...new Set([...RECEIVED_FIELDS, ...TRANSFER_FIELDS])];
 const STATE_FIELDS = ["effects.changed_objects", "effects.unchanged_consensus_objects", ...["object_id", "version", "json"].map((f) => `objects.objects.${f}`)];
 const CHECKS_ENABLED = 0;
 const SUMMARY_FIELDS = ["sequence_number", "summary.total_network_transactions", "summary.timestamp"];
@@ -572,17 +599,57 @@ export class SuiAdapter implements EventAdapter {
       (bounds) => list({ readMask: { paths: RECEIVED_FIELDS }, filter: { terms: [{ literals: [affected] }] }, ...bounds }),
       async ({ transaction }) => {
         if (transaction === undefined) return [];
-        const version = await this.versionOf(transaction);
-        const calls = callsOf(transaction.transaction);
-        return ((transaction.events?.events ?? []) as SuiEvent[]).flatMap((raw, eventIndex) => {
-          const event = withCall(this.shaped(raw, version, eventIndex), calls, raw);
-          if (types !== undefined && !types.has(event.type)) return [];
-          if (transaction.digest !== undefined) event.transactionHash = transaction.digest;
-          if (transaction.timestamp !== undefined) event.timestamp = micros(transaction.timestamp);
-          return [event];
-        });
+        const events = this.eventsIn(transaction, await this.versionOf(transaction));
+        return types === undefined ? events : events.filter(({ type }) => types.has(type));
       },
     );
+  }
+
+  /** Every event of one listed transaction, with its call, digest and time. */
+  private eventsIn(transaction: ReceivedTransaction, version: bigint): StreamdEvent[] {
+    const calls = callsOf(transaction.transaction);
+    return (transaction.events?.events ?? []).map((raw, eventIndex) => {
+      const event = withCall(this.shaped(raw, version, eventIndex), calls, raw);
+      if (transaction.digest !== undefined) event.transactionHash = transaction.digest;
+      if (transaction.timestamp !== undefined) event.timestamp = micros(transaction.timestamp);
+      return event;
+    });
+  }
+
+  /**
+   * Every transaction the node lists as affecting `account`, whoever signed
+   * it, paged as `fetchEvents` pages events, with `limit` counting
+   * transactions. Events, call and balance changes come in the one read, so
+   * a transaction with no events is a record too.
+   */
+  async fetchActivity(options: FetchOptions = {}, account: string): Promise<SuiAccountPage> {
+    const address = suiAddress(account);
+    const list = this.listing("fetchActivity");
+    const affected: TransactionLiteral = { negated: false, predicate: { oneofKind: "affectedAddress", affectedAddress: { address } } };
+    const page = await this.walk<ListTransactionsFrame>(
+      options,
+      (bounds) => list({ readMask: { paths: ACTIVITY_FIELDS }, filter: { terms: [{ literals: [affected] }] }, ...bounds }),
+      async ({ transaction }) => {
+        if (transaction === undefined) return [];
+        const version = await this.versionOf(transaction);
+        const { digest, timestamp, transaction: signed } = transaction as BalanceChangeTransaction;
+        const call = onlyCall(transaction.transaction);
+        const envelope = {
+          version,
+          ...(digest !== undefined && { transactionHash: digest }),
+          ...(timestamp !== undefined && { timestamp: micros(timestamp) }),
+          ...(signed?.sender !== undefined && signed.sender !== "" && { sender: normalizeSuiAddress(signed.sender) }),
+          ...(call !== undefined && { entryFunction: call }),
+        };
+        const data: SuiAccountTransaction = {
+          ...envelope,
+          events: this.eventsIn(transaction as ReceivedTransaction, version),
+          transfers: transfersOf(transaction, version).filter((t) => t.data.from === address || t.data.to === address),
+        };
+        return [{ type: ACTIVITY_TYPE, data, sequenceNumber: 0n, eventIndex: 0, ...envelope }];
+      },
+    );
+    return page as SuiAccountPage;
   }
 
   private listing(what: string): NonNullable<SuiLedgerClient["ledgerService"]["listTransactions"]> {

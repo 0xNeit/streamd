@@ -3479,6 +3479,25 @@ through something else, such as a `CachingAdapter` over a `SuiAdapter`, and ever
   mainnet needs a `batchSize` near the node's 500-transaction page. `withAssetInfo` adds `symbol`
   and `decimals` from the coin's metadata, and `formatAmount` applies them. Object (NFT)
   transfers are not balance changes and are not reported.
+- **Account activity:** `sui.activity(address, callback, options?)` and
+  `sui.getActivity(address, filter?)` deliver one record per transaction that affected an address
+  or SuiNS name, whoever signed it, its `data` a `SuiActivity { direction, transfers,
+  balanceChanges, events, names? }` as [on Aptos](#account-activity):
+
+  ```ts
+  for (const { transactionHash, data } of await sui.getActivity(me, { fromVersion: -5_000n, withAssetInfo: true })) {
+    console.log(transactionHash, data.direction, data.balanceChanges);
+  }
+  ```
+
+  One `ListTransactions` walk, narrowed on the node, reads the events, the call and the balance
+  changes together, so a plain coin transfer, which emits no event, is a record too. `transfers`
+  are the ones `sui.transfers({ account })` reports, and `balanceChanges` their net per coin type,
+  so gas is in neither. The envelope carries the digest, `timestamp`, `sender` and the
+  transaction's one `MoveCall`; `eventIndex` is 0 and `type` `0x2::tx_context::TxContext`. A
+  failed transaction is a record with no transfers. `withAssetInfo` adds `symbol` and `decimals`
+  to `transfers`, and `withNames` adds `names` for the address, the sender and every
+  counterparty. `withValue` is not supported on Sui.
 
   ```ts
   sui.transfers((t) => console.log(t.data.from, "->", t.data.to, formatAmount(t.data.amount, 9)), { account: me, asset: "0x2::sui::SUI" });

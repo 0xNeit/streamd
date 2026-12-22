@@ -75,7 +75,8 @@ export interface ExplainHost {
   pollInterval: number;
 }
 
-function balanceChanges(transfers: Transfer[]): SuiAccountBalanceChange[] {
+/** Net per account and coin type over `transfers`, zero nets left out. */
+export function balanceChanges(transfers: Transfer[]): SuiAccountBalanceChange[] {
   const sums = new Map<string, Map<string, bigint>>();
   const add = (account: string | undefined, asset: string, delta: bigint) => {
     if (account === undefined) return;
