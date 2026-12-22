@@ -9,3 +9,5 @@ export type {
   IdbTransactionLike,
   IndexedDbPageStoreOptions,
 } from "./pages.js";
+export { IndexedDbEventStore, IndexedDbStoreAdapter, storeEvents } from "./events.js";
+export type { IdbKeyRangeLike, IndexedDbEventStoreOptions, StoreEventsOptions } from "./events.js";
