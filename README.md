@@ -5689,6 +5689,29 @@ redelivery of an alert still being handled `503`, both of which `streamd alert` 
 otherwise, repeats included. `onError` is told what caused a `400` or `500`. `streamd positions
 --to` alerts have another shape and are not read by it.
 
+**Try rules on history first.** `--dry-run` reads a past range and prints the alerts the rules
+would have sent, one JSON line each, exactly as the webhook would have received them. It sends
+nothing and neither reads nor writes a cursor file:
+
+```sh
+streamd alert --rules rules.json --dry-run --from-time 1m
+streamd alert --rules rules.json --dry-run --from-version 7984000000 --to-version 7984010000
+```
+
+Rules run one after another, those over the same descriptor reusing the pages already read, each
+ending with a summary on stderr. For an anomaly rule,
+`baselineWindows` is how many closed windows its baseline ended with, so a rule that stayed quiet
+because it never had `minBaseline` windows can be told from one that never left its band:
+
+```json
+{"backtest":{"rule":"fee-rate","events":41873,"alerts":0,"baselineWindows":4}}
+```
+
+It needs `--from-version` or `--from-time`; `--to-version` defaults to the head, and is refused
+without `--dry-run`. The delivery flags, `--cursor-file` and `--poll-interval` are refused with it.
+As in a live run, the window still open at the end is not judged as `below`. Unlike one, a field
+that fails `decode` ends the run with exit `1` rather than being skipped.
+
 **The cursor file** holds one JSON object: each rule's cursor beside its open window (start,
 count or sum, and whether it alerted; for an anomaly rule also `history`, the baseline's values
 oldest first, and `partial` on the first window), written atomically after each delivered page and on exit.
