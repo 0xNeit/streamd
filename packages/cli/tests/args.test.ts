@@ -2399,3 +2399,42 @@ describe("parseCommand --replay", () => {
     expect(() => parseCommand(argv as string[])).toThrow(error);
   });
 });
+
+describe("parseCommand conformance", () => {
+  const options = (...argv: string[]) => {
+    const parsed = parseCommand(["conformance", ...argv]);
+    if (parsed.command !== "conformance") throw new Error("expected a conformance command");
+    return parsed.options;
+  };
+
+  it("checks a node by default, or a gateway with its token", () => {
+    expect(options("--from-version", "5", "--limit", "10", "--max-pages", "2", TYPE)).toMatchObject({
+      network: "mainnet", fromVersion: 5n, limit: 10, maxPages: 2, descriptor: { kind: "module" },
+    });
+    expect(options("--gateway", "http://127.0.0.1:8787", "--token", "t", TYPE)).toMatchObject({ gateway: "http://127.0.0.1:8787", token: "t" });
+  });
+
+  it("keeps a node's API key out of a gateway check", () => {
+    const saved = process.env.APTOS_API_KEY;
+    process.env.APTOS_API_KEY = "node-key";
+    try {
+      expect(options("--gateway", "http://h", TYPE).apiKey).toBeUndefined();
+      expect(options(TYPE).apiKey).toBe("node-key");
+    } finally {
+      if (saved === undefined) delete process.env.APTOS_API_KEY;
+      else process.env.APTOS_API_KEY = saved;
+    }
+  });
+
+  it.each([
+    [[], /event/],
+    [["--token", "t", TYPE], /needs --gateway/],
+    [["--gateway", "ftp://user:secret@h", TYPE], /--gateway must be an http or https URL$/],
+    [["--gateway", "http://h", "--token", "", TYPE], /--token must not be empty/],
+    [["--gateway", "http://h", "--node-url", "http://n", TYPE], /--node-url cannot be combined with --gateway/],
+    [["--gateway", "http://h", "--api-key", "k", TYPE], /--api-key cannot be combined with --gateway/],
+    [["--node-url", "http://a", "--node-url", "http://b", TYPE], /reads one node/],
+  ] as [string[], RegExp][])("rejects %j", (argv, pattern) => {
+    expect(() => parseCommand(["conformance", ...argv])).toThrow(pattern);
+  });
+});

@@ -380,6 +380,18 @@ export interface CompareOptions extends Endpoint {
   limit?: number;
 }
 
+export interface ConformanceOptions extends Endpoint {
+  descriptor: EventDescriptor;
+  /** Check a streamd gateway instead of a node. */
+  gateway?: string;
+  /** The gateway's token; never printed, and set only with `gateway`. */
+  token?: string;
+  fromVersion?: bigint;
+  maxPages?: number;
+  /** Page size. */
+  limit?: number;
+}
+
 /** Node 0 is `nodeUrl` and takes the API key; the others are `extraNodeUrls`, compared with it. */
 export interface MonitorOptions extends Endpoint {
   /** What each round compares; FeeStatement on Aptos when no descriptor is given. */
@@ -472,6 +484,7 @@ export type ParsedCommand =
   | { command: "codegen"; options: CodegenOptions }
   | { command: "coverage"; options: CoverageOptions }
   | { command: "compare"; options: CompareOptions }
+  | { command: "conformance"; options: ConformanceOptions }
   | { command: "monitor"; options: MonitorOptions }
   | { command: "serve"; options: ServeOptions };
 
@@ -597,6 +610,17 @@ const COMPARE_OPTIONS = {
   against: { type: "string" },
   "from-version": { type: "string" },
   "to-version": { type: "string" },
+  "max-pages": { type: "string" },
+  limit: { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
+const CONFORMANCE_OPTIONS = {
+  ...DESCRIPTOR_OPTIONS,
+  ...ENDPOINT_OPTIONS,
+  gateway: { type: "string" },
+  token: { type: "string" },
+  "from-version": { type: "string" },
   "max-pages": { type: "string" },
   limit: { type: "string" },
   help: { type: "boolean", short: "h" },
@@ -895,6 +919,7 @@ export const USAGE = `Usage:
   streamd check <eventType>...
   streamd record --from-version <n> --to-version <n> [--out <file>] [--cache <file>] <eventType>...
   streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] (<address> | <address>::<module>)...
+  streamd conformance [--gateway <url>] [--from-version <n>] [options] <eventType>...
   streamd compare --against <url> --from-version <n> --to-version <n> [options] <eventType>...
   streamd monitor --node-url <url> --node-url <url>... [options] [<eventType>...]
   streamd serve --from-file <tail.jsonl> [--listen <[host:]port>] [options]
@@ -958,6 +983,9 @@ name resolves a name to its address, or an address (0x...) to its primary
 name, as one JSON line; name is null when the address has none.
 check says whether each event type can be emitted, and exits 1 if one cannot.
 record runs a bounded query and writes a recording for replayAdapter tests.
+conformance checks a node, or with --gateway a streamd gateway, against the rules
+an event source must keep, printing each as pass, fail or skip and exiting 1 on a
+failure.
 compare reads one range from two nodes and prints what one has that the other
 does not, exiting 1 if they disagree.
 monitor reads every --node-url each --interval and prints one record per round
@@ -1059,7 +1087,7 @@ Options:
   --limit <n>            tail, transfers, swaps, sales, activity, upgrades, watch: exit after printing n;
                          balances, proposals, stake-pools, multisig: after n changes;
                          record, query, inspect: stop after n;
-                         compare: page size; monitor: rounds
+                         compare, conformance: page size; monitor: rounds
   --rules <file>         alert: the rules file (required)
   --to <url>             forward, alert: webhook URL (http or https, required); positions:
                          webhook for crossing alerts (optional); forward also
@@ -1143,7 +1171,10 @@ Options:
                          tx takes a base58 digest, and --handle, --field,
                          --creation-number, --resource and --api-key are refused
   --against <url>        compare: the second node's fullnode URL (required)
-  --max-pages <n>        compare: most pages read from each node (default: 10)
+  --max-pages <n>        compare: most pages read from each node (default: 10); conformance: most
+                         pages walked (default: 3)
+  --gateway <url>        conformance: the streamd gateway to check, its token from --token or
+                         ${TOKEN_ENV}
   --interval <ms>        monitor: time between rounds, and each node call's timeout
                          (default: 10000)
   --window <duration>    monitor: how far back the window sums reach, as 30s, 5m, 1h or 1d
@@ -1807,6 +1838,39 @@ function parseRecord(args: string[]): ParsedCommand {
   if (values.out !== undefined) options.out = values.out;
   withCache(options, values.cache, sui);
   return { command: "record", options };
+}
+
+function parseConformance(args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() =>
+    parseArgs({ args, options: CONFORMANCE_OPTIONS, allowPositionals: true, strict: true }),
+  );
+  if (values.help) return { command: "help" };
+  const sui = chain(values.chain);
+  const options: ConformanceOptions = {
+    descriptor: descriptor("conformance", values, positionals, sui),
+    ...endpoint(values, sui, "conformance"),
+  };
+  if (values.gateway === undefined) {
+    if (values.token !== undefined) throw new UsageError("--token is a gateway's, so it needs --gateway");
+    withKey(options, values["api-key"]);
+  } else {
+    // Not echoed: a URL can carry credentials.
+    if (httpUrl(values.gateway) === undefined) throw new UsageError("--gateway must be an http or https URL");
+    for (const flag of ["network", "node-url", "api-key"] as const) {
+      if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, which has a node of its own`);
+    }
+    if (values.token === "") throw new UsageError("--token must not be empty");
+    options.gateway = values.gateway;
+    const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
+    if (token !== undefined) options.token = token;
+  }
+  const fromVersion = version(values["from-version"]);
+  if (fromVersion !== undefined) options.fromVersion = fromVersion;
+  const maxPages = integer("max-pages", values["max-pages"], 1, 1000);
+  if (maxPages !== undefined) options.maxPages = maxPages;
+  const limit = integer("limit", values.limit, 1, 1000);
+  if (limit !== undefined) options.limit = limit;
+  return { command: "conformance", options };
 }
 
 function parseCompare(args: string[]): ParsedCommand {
@@ -2527,6 +2591,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (command === "codegen") return parseCodegen(rest);
   if (command === "coverage") return parseCoverage(rest);
   if (command === "compare") return parseCompare(rest);
+  if (command === "conformance") return parseConformance(rest);
   if (command === "monitor") return parseMonitor(rest);
   if (command === "serve") return parseServe(rest);
   throw new UsageError(`unknown command: ${command}`);
