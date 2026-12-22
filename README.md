@@ -6751,12 +6751,35 @@ the commands that read events (`--network`, `--node-url`, `--api-key`, `--archiv
 | --- | --- | --- |
 | `--listen [host:]port` | `127.0.0.1:8787` | any host but loopback needs a token |
 | `--token` or `STREAMD_GATEWAY_TOKEN` | none | required on every request as `Authorization: Bearer <t>`, or `?access_token=<t>` where a browser cannot set headers (`EventSource`, `WebSocket`); query strings can end up in logs |
+| `--token-file <file>` | none | tokens that each open only some routes, below |
 | `--allow-origin <origin>` | none | browser origins sent CORS headers and allowed to open WebSockets, repeatable, or `*` |
 | `--max-topics <n>` | 32 | descriptors followed at once; a new one past it answers 503 |
 | `--max-connections <n>` | 1000 | open SSE and WebSocket streams; past it, 503 |
 | `--db <file>` | none | keeps each topic's events in SQLite, so clients resume across a restart |
 | `--webhooks <file>` | none | enables the webhook API, keeping webhooks and their cursors in the file |
 | `--webhook-allow-private` | off | lets webhook targets be non-public addresses |
+
+**Tokens for some routes.** `--token` opens everything, so keep it off web pages. `--token-file` lists
+tokens that each open only their scopes, and works with or without `--token`:
+
+```json
+{
+  "tokens": [
+    { "name": "web page", "token": "<16 or more ASCII characters>", "scopes": ["streams"] },
+    { "name": "backend", "token": "<another>", "scopes": ["fetch", "webhooks"] }
+  ]
+}
+```
+
+| Scope | Opens |
+| --- | --- |
+| `streams` | `/v1/events` and `/v1/ws` |
+| `fetch` | `/v1/fetch`, `/v1/head` and `/v1/earliest`: `GatewayAdapter`, and the CLI's `--gateway` |
+| `webhooks` | every `/v1/webhooks` route, on every webhook, whoever registered it |
+
+A route outside a token's scopes answers 403. `/v1/status` and `/metrics` open only to `--token`. The
+file is read once, at the start, and a bad one stops `serve` with exit code 1. A token in a web page can
+be copied by anyone who opens the page: it limits what they can do, not who can do it.
 
 Clients name the descriptor as JSON in a `descriptor` query parameter, with `creationNumber`
 as a decimal string:
@@ -6869,8 +6892,8 @@ bun x streamd serve --from-file fees.jsonl
 stream count and the number of registered webhooks.
 
 **Metrics.** `GET /metrics` answers Prometheus text exposition
-(`text/plain; version=0.0.4; charset=utf-8`) under the same rule as `/v1/status`: the token
-when one is set, as `Authorization: Bearer` (Prometheus's `authorization` scrape setting) or
+(`text/plain; version=0.0.4; charset=utf-8`) under the same rule as `/v1/status`: `--token`'s
+token when any token is set, as `Authorization: Bearer` (Prometheus's `authorization` scrape setting) or
 `?access_token=`, and otherwise only a loopback `Host`. It sits at `/metrics` rather than under
 `/v1`, since that is Prometheus's default path and the format carries its own version.
 
@@ -6923,7 +6946,7 @@ curl -X POST http://127.0.0.1:8787/v1/webhooks -H "content-type: application/jso
 | `POST /v1/webhooks/<id>/resume` | restarts a failed webhook from its cursor |
 | `POST /v1/webhooks/<id>/rotate` | the webhook with a new `secret`, returned only here, and `secretChangesAt`, when POSTs start being signed with it |
 
-The routes take the gateway's token like every other, and exist only with `--webhooks`.
+The routes take `--token`'s token or one with the `webhooks` scope, and exist only with `--webhooks`.
 Without a token they refuse any request carrying an `Origin` header (403): a loopback gateway
 is reachable from every page its operator opens, so browsers are kept off the webhook API.
 

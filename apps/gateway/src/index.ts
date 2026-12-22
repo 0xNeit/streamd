@@ -1,5 +1,5 @@
-export { createGateway } from "./server.js";
-export type { Gateway, GatewayOptions, GatewayStatus, SocketData } from "./server.js";
+export { GATEWAY_SCOPES, createGateway } from "./server.js";
+export type { Gateway, GatewayOptions, GatewayScope, GatewayStatus, GatewayToken, SocketData } from "./server.js";
 export type { HistoryDatabase, HistoryOptions } from "./history.js";
 export type { TopicStatus } from "./topics.js";
 export { GatewayAdapter } from "./adapter.js";
