@@ -461,6 +461,8 @@ export interface ServeOptions extends Endpoint {
   listen: { host: string; port: number };
   /** Saved `tail` output every read is answered from, with no node; never with node flags or `webhooks`. */
   fromFile?: string;
+  /** A SQLite file keeping each topic's events across restarts; never with `fromFile`. */
+  db?: string;
   /** Required unless `listen.host` is loopback. */
   token?: string;
   allowOrigins?: string[];
@@ -705,6 +707,7 @@ export const MAX_COMPARE_RANGE = 100_000n;
 const SERVE_OPTIONS = {
   ...READ_OPTIONS,
   "from-file": { type: "string" },
+  db: { type: "string" },
   listen: { type: "string" },
   token: { type: "string" },
   "allow-origin": { type: "string", multiple: true },
@@ -1220,7 +1223,8 @@ Options:
   --secret <s>           forward, alert, positions: sign each body with HMAC-SHA256 in ${SIGNATURE_HEADER},
                          a Redis entry's signature field or a NATS or Kafka header (or set
                          ${SECRET_ENV}, which keeps it out of ps)
-  --db <file>            store: SQLite file to write (this or --postgres)
+  --db <file>            store: SQLite file to write (this or --postgres); serve: keep each topic's
+                         last 100000 events there, so clients resume across a restart
   --postgres <url>       store: Postgres database to write, postgres://user@host/db; Bun.SQL
                          under Bun, pg under Node (npm i pg); the URL is never printed, and
                          PGPASSWORD keeps the password out of it and out of ps
@@ -2241,6 +2245,7 @@ function parseServe(args: string[]): ParsedCommand {
     for (const flag of ["chain", "network", "node-url", "archive", "api-key", "stats"] as const) {
       if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --from-file, which reads no node`);
     }
+    if (values.db !== undefined) throw new UsageError("--db cannot be combined with --from-file: its events are already in a file");
     // A webhook's saved cursor would be a position in the file, wrong for a node read later.
     if (values.webhooks !== undefined) throw new UsageError("--webhooks cannot be combined with --from-file");
   }
@@ -2251,6 +2256,8 @@ function parseServe(args: string[]): ParsedCommand {
   };
   withKey(options, values["api-key"]);
   if (values["from-file"] !== undefined) options.fromFile = values["from-file"];
+  if (values.db === "") throw new UsageError("--db must not be empty");
+  if (values.db !== undefined) options.db = values.db;
   if (values.token === "") throw new UsageError("--token must not be empty");
   const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
   if (token !== undefined) options.token = token;

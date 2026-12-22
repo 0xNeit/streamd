@@ -50,15 +50,15 @@ describe("Topics", () => {
     topics.join(topic, collector().subscriber);
     adapter.push(ev(1));
     await waitFor(() => topic.seq === 1);
-    expect(topic.after(topic.id(0))!.map((e) => e.seq)).toEqual([1]);
-    expect(topic.after(topic.id(1))).toEqual([]);
+    expect(topic.position(topic.id(0))).toBe(0);
+    expect(topic.read(0, 10)!.map((e) => e.seq)).toEqual([1]);
+    expect(topic.read(1, 10)).toEqual([]);
     adapter.push(ev(2), ev(3));
     await waitFor(() => topic.seq === 3);
-    expect(topic.after(topic.id(1))!.map((e) => e.seq)).toEqual([2, 3]);
-    expect(topic.after(topic.id(0))).toBeUndefined();
-    expect(topic.after(topic.id(4))).toBeUndefined();
-    expect(topic.after("00000000:1")).toBeUndefined();
-    expect(topic.after("junk")).toBeUndefined();
+    expect(topic.read(1, 10)!.map((e) => e.seq)).toEqual([2, 3]);
+    expect(topic.read(1, 1)!.map((e) => e.seq)).toEqual([2]);
+    expect(topic.read(0, 10)).toBeUndefined();
+    for (const id of [topic.id(0), topic.id(4), "00000000:1", "junk"]) expect(topic.position(id)).toBeUndefined();
     expect(topic.buffered).toBe(2);
     topics.close();
   });
@@ -77,7 +77,7 @@ describe("Topics", () => {
     expect(topic.subscription!.active).toBe(false);
     const again = topics.open(PINGS);
     expect(again).not.toBe(topic);
-    expect(again.after(topic.id(0))).toBeUndefined();
+    expect(again.position(topic.id(0))).toBeUndefined();
     topics.close();
   });
 

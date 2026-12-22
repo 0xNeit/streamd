@@ -62,6 +62,22 @@ function connect(url: string, headers?: Record<string, string>) {
 }
 
 describe("WebSocket streams", () => {
+  it("feeds a resuming socket a backlog many times maxQueuedBytes, then follows live", async () => {
+    const adapter = new CountingAdapter();
+    const { gateway, url } = serve({ maxQueuedBytes: 2000 }, adapter);
+    const holding = connect(url);
+    await holding.opened;
+    await waitFor(() => holding.first !== undefined);
+    const wide = (v: number) => ({ ...ev(v), data: { n: String(v), pad: "x".repeat(5000) } });
+    for (let i = 0; i < 900; i += 100) adapter.push(...Array.from({ length: 100 }, (_, j) => wide(i + j + 1)));
+    await waitFor(() => gateway.status().topics[0]?.buffered === 900);
+    const stream = connect(`${url}&lastEventId=${holding.first}`);
+    await waitFor(() => stream.messages.length === 900);
+    adapter.push(ev(901));
+    await waitFor(() => stream.messages.length === 901);
+    expect(stream.messages.map((m) => Number(m.version))).toEqual(Array.from({ length: 901 }, (_, i) => i + 1));
+  });
+
   it("sends each event as {id, event}, the same ids SSE uses, and resumes after lastEventId", async () => {
     const adapter = new CountingAdapter();
     const { gateway, url } = serve({}, adapter);
