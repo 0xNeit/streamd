@@ -5810,6 +5810,35 @@ streamd query --cache pages.db --from-version 7984000000 --to-version 7984001000
   such failure is reported on stderr.
 - **Sui.** `SuiAdapter` never marks a page settled, so `--cache` with `--chain sui` is refused.
 
+### Count and total a range
+
+`streamd count` reads a closed range and prints totals rather than events:
+
+```sh
+# how many deposits in the last ten seconds
+streamd count --from-time 10s 0x1::fungible_asset::Deposit
+# with the amounts added up, one line per store, largest total first
+streamd count --from-time 10s --sum amount --group-by store 0x1::fungible_asset::Deposit
+```
+
+```json
+{"group":"0x5b...","count":"12","sum":"48210000000"}
+{"group":"0x9f...","count":"3","sum":"150000000"}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--from-version <n>`, `--from-time <t>` | where the range starts (one is required) |
+| `--to-version <n \| head>` | where it ends (default the head, read once) |
+| `--sum <path>` | total the integer at this dotted path in the event's `data`, at full precision |
+| `--group-by <path>` | one line per value of this field, by total, or by count without `--sum` |
+
+It takes `query`'s descriptors, [filter flags](#filter-events) and node flags, on Aptos and `--chain sui`.
+A missing `--sum` field adds nothing, and one that is not an integer exits `1`. Events without the
+`--group-by` field are left out, their number reported on stderr. Addresses are grouped as the
+chain reports them. Nothing is printed until the whole range is read, and an interrupt prints
+nothing and exits `130`, since a partial total would look complete.
+
 ### Inspect a resource over time
 
 `streamd inspect` prints what each transaction in a range did to one resource, one JSON line per
