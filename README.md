@@ -5112,6 +5112,7 @@ streamd forward --to https://hooks.example.com/aptos \
 | `--header 'Name: value'` | extra request header, repeatable |
 | `--secret <key>` | sign each body (or set `STREAMD_WEBHOOK_SECRET`, which keeps it out of `ps` and shell history) |
 | `--batch-size <n>` | most events per POST (default `25`); a page larger than it, since sources return whole transactions, goes in several |
+| `--replay-speed <n>` | with `--to-version`: deliver at chain pace times `n`; see [Replaying at chain pace](#replaying-at-chain-pace) |
 | `--to-version <n>` | deliver the range up to this version, then exit `0` |
 
 `--network`, `--node-url`, `--from-version` and `--poll-interval` work as for `tail`.
@@ -5417,6 +5418,29 @@ Exit codes: `0` on Ctrl-C or `SIGTERM`, which abandons an in-flight POST, `XADD`
 without moving the cursor; `1` when a batch fails past its retries or fails at once, the Redis
 or Kafka client cannot be loaded, the subscription stops on an error, the cursor file cannot be read or
 written, or `--to-version` is above the head; `2` for invalid arguments. Run it under a supervisor that restarts on `1`.
+
+#### Replaying at chain pace
+
+`--replay-speed <n>` spaces a `--to-version` range out as it happened, `n` times faster, to try a
+receiver against realistic traffic. `1` is real time, `60` plays an hour in a minute and `0.5`
+runs at half speed:
+
+```sh
+streamd forward --to http://localhost:3000/hook --from-version 3000000000 \
+  --to-version 3000002000 --replay-speed 10 0x1::coin::CoinDeposit
+```
+
+- Each delivery holds the events of one block time, at most `--batch-size` of them, and is due at
+  its chain time over `<n>` after the first. Late deliveries go out at once until the replay has
+  caught up.
+- A page of up to 1000 events is read, played, then the next is read, so expect a pause between
+  pages, and no pace faster than the source can be read. A module event type is a scan of every
+  transaction, which a public Aptos mainnet node may serve slower than real time; use a node of
+  your own, or a lower speed, when the pace matters.
+- The cursor file means what it always does, and moves once a page is delivered. A run stopped
+  part way through a page delivers that whole page again. `--batch-size` also sets the page size,
+  so a small one repeats less and reads more slowly.
+- It works with every kind of `--to`. Event handles are refused, since their events carry no time.
 
 ### Alert on thresholds
 
