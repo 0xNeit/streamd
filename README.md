@@ -5281,6 +5281,21 @@ Bun.serve({ port: 8787, fetch: receive });
 streamd forward --to http://127.0.0.1:8787 --secret "$STREAMD_WEBHOOK_SECRET" 0x1::coin::DepositEvent
 ```
 
+Under `node:http` or Express, wrap it with `toNodeHandler` from `@streamd/receiver/node`:
+
+```ts
+import { createServer } from "node:http";
+import { toNodeHandler } from "@streamd/receiver/node";
+
+createServer(toNodeHandler(receive)).listen(8787);
+// or, in Express, before any body parser
+app.post("/hook", toNodeHandler(receive));
+```
+
+The body is streamed, so one over `maxBodyBytes` is refused as it arrives. The signature covers the
+raw bytes, so mount the route before `express.json()`: a body it already parsed answers `500`
+saying so, while one kept by `express.raw()` is used. It takes `createAlertReceiver`'s handler too.
+
 Each request is checked in order, and nothing is parsed before the signature holds:
 
 | Answer | When | What `forward` does |
