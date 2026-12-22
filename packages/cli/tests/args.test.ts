@@ -2266,6 +2266,7 @@ describe("parseCommand serve", () => {
       maxTopics: 8,
       maxConnections: 50,
     });
+    expect(serve("--listen", "0.0.0.0:1", "--token-file", "t.json")).toMatchObject({ tokenFile: "t.json" });
     expect(serve("--db", "topics.db").db).toBe("topics.db");
     expect(serve("--listen", "localhost:1").listen).toEqual({ host: "localhost", port: 1 });
     expect(serve("--listen", "[::1]:1").listen).toEqual({ host: "::1", port: 1 });
@@ -2285,6 +2286,7 @@ describe("parseCommand serve", () => {
   it.each([
     [["serve", "--listen", "0.0.0.0:9000"], /serve needs --token/],
     [["serve", "--db", ""], /--db must not be empty/],
+    [["serve", "--token-file", ""], /--token-file must not be empty/],
     [["serve", "--db", "t.db", "--from-file", "x.jsonl"], /--db cannot be combined with --from-file/],
     [["serve", "--listen", "10.0.0.1:9000"], /serve needs --token/],
     [["serve", "--token", ""], /--token must not be empty/],

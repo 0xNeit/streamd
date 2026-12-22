@@ -11,6 +11,17 @@ import { Webhooks } from "./webhooks.js";
 import type { WebhooksOptions } from "./webhooks.js";
 import { parseDescriptor, parseFetchOptions, toJson, toWireError } from "./wire.js";
 
+/** What a scoped token opens: the live streams, `GatewayAdapter`'s reads, or the webhook API. */
+export const GATEWAY_SCOPES = ["streams", "fetch", "webhooks"] as const;
+export type GatewayScope = (typeof GATEWAY_SCOPES)[number];
+
+export interface GatewayToken {
+  /** Names the token in errors, which never show it. */
+  name: string;
+  token: string;
+  scopes: readonly GatewayScope[];
+}
+
 export interface GatewayOptions {
   /** Every topic polls through this client, so its limits and defaults apply. */
   client: StreamdClient;
@@ -26,10 +37,12 @@ export interface GatewayOptions {
   /** After this many ms an upstream read fails with a `StreamdNetworkError` (default: 30000). */
   requestTimeout?: number;
   /**
-   * When set, every request must carry it as `Authorization: Bearer` or
-   * `access_token`. Without it, only requests whose `Host` is loopback are served.
+   * Opens every route, carried as `Authorization: Bearer` or `access_token`.
+   * With neither it nor `tokens`, only requests whose `Host` is loopback are served.
    */
   token?: string;
+  /** Tokens that open only the routes in their scopes; `/v1/status` and `/metrics` stay `token`'s. */
+  tokens?: readonly GatewayToken[];
   /** Browser origins answered with CORS headers and let open WebSockets; `"*"` for any. */
   allowOrigins?: readonly string[];
   /** Distinct descriptors followed at once (default: 32). */
@@ -220,11 +233,49 @@ function resume(topics: Topics, descriptor: EventDescriptor, lastEventId: string
   return { topic, start };
 }
 
+/** A token's digest and what it opens. */
+interface Grant {
+  digest: Buffer;
+  scopes: ReadonlySet<GatewayScope> | "all";
+}
+
+function grantsOf({ token, tokens }: GatewayOptions): Grant[] {
+  // No grants would mean no token is asked for, which an empty list cannot have meant.
+  if (tokens?.length === 0) throw new StreamdError("tokens must not be empty; leave it out for a gateway without them");
+  if (token === "") throw new StreamdError("token must not be empty; leave it out for a gateway without one");
+  const grants: Grant[] = token === undefined ? [] : [{ digest: digest(token), scopes: "all" }];
+  for (const { name, token: scoped, scopes } of tokens ?? []) {
+    if (typeof scoped !== "string" || scoped === "") throw new StreamdError(`token ${JSON.stringify(name)} must not be empty`);
+    if (scopes.length === 0 || scopes.some((scope) => !GATEWAY_SCOPES.includes(scope))) {
+      throw new StreamdError(`token ${JSON.stringify(name)} needs scopes from ${GATEWAY_SCOPES.join(", ")}`);
+    }
+    const hashed = digest(scoped);
+    if (grants.some((grant) => grant.digest.equals(hashed))) throw new StreamdError(`token ${JSON.stringify(name)} is given twice`);
+    grants.push({ digest: hashed, scopes: new Set(scopes) });
+  }
+  return grants;
+}
+
+/** The scope a path needs, or `undefined` for one only the full token opens. */
+function scopeOf(path: string): GatewayScope | undefined {
+  if (path === "/v1/events" || path === "/v1/ws") return "streams";
+  if (path === "/v1/fetch" || path === "/v1/head" || path === "/v1/earliest") return "fetch";
+  return path === "/v1/webhooks" || path.startsWith("/v1/webhooks/") ? "webhooks" : undefined;
+}
+
 /**
  * A gateway over `options.client`: one topic per descriptor however many
  * clients follow it, served as Server-Sent Events and WebSocket streams.
  */
 export function createGateway(options: GatewayOptions): Gateway {
+  // Checked before anything starts, since a caller refused here has no gateway to close.
+  const grants = grantsOf(options);
+  for (const name of ["maxTopics", "maxConnections", "buffer", "maxUpstreamRequests", "requestTimeout"] as const) {
+    const value = options[name];
+    if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
+      throw new StreamdError(`${name} must be a positive integer: ${value}`);
+    }
+  }
   const topics = new Topics({
     client: options.client,
     maxTopics: options.maxTopics ?? 32,
@@ -235,12 +286,6 @@ export function createGateway(options: GatewayOptions): Gateway {
     onError: options.onError,
     ...(options.history !== undefined && { history: new TopicHistory(options.history) }),
   });
-  for (const name of ["maxTopics", "maxConnections", "buffer", "maxUpstreamRequests", "requestTimeout"] as const) {
-    const value = options[name];
-    if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
-      throw new StreamdError(`${name} must be a positive integer: ${value}`);
-    }
-  }
   const requestTimeout = options.requestTimeout ?? 30_000;
   const limited = options.adapter === undefined
     ? undefined
@@ -258,7 +303,6 @@ export function createGateway(options: GatewayOptions): Gateway {
   const maxConnections = options.maxConnections ?? 1000;
   const maxQueuedBytes = options.maxQueuedBytes ?? 1024 * 1024;
   const allowed = new Set(options.allowOrigins ?? []);
-  const token = options.token === undefined ? undefined : digest(options.token);
   const connections = new Set<Connection>();
   /** WebSockets upgraded and not yet open, counted against `maxConnections` too. */
   let upgrading = 0;
@@ -273,12 +317,20 @@ export function createGateway(options: GatewayOptions): Gateway {
     return allowed.has(origin) ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
   }
 
-  function authorized(request: Request, url: URL): boolean {
+  /** `undefined` when the request may go on, else the status refusing it. */
+  function refusal(request: Request, url: URL): 401 | 403 | undefined {
     // With no token the gateway trusts loopback, so a page that rebinds its own name to 127.0.0.1 is refused.
-    if (token === undefined) return LOOPBACK_HOST.test(request.headers.get("host") ?? url.host);
+    if (grants.length === 0) return LOOPBACK_HOST.test(request.headers.get("host") ?? url.host) ? undefined : 401;
     const header = request.headers.get("authorization");
     const given = header?.startsWith("Bearer ") ? header.slice(7) : url.searchParams.get("access_token");
-    return given !== null && given !== undefined && timingSafeEqual(digest(given), token);
+    if (given === null || given === undefined) return 401;
+    const hashed = digest(given);
+    let scopes: Grant["scopes"] | undefined;
+    // Every grant is compared, so timing does not say which matched.
+    for (const grant of grants) if (timingSafeEqual(hashed, grant.digest)) scopes = grant.scopes;
+    if (scopes === undefined) return 401;
+    const needed = scopeOf(url.pathname);
+    return scopes === "all" || (needed !== undefined && scopes.has(needed)) ? undefined : 403;
   }
 
   function reserve(): void {
@@ -527,7 +579,7 @@ export function createGateway(options: GatewayOptions): Gateway {
 
   async function webhookRoute(hooks: Webhooks, request: Request, url: URL): Promise<Response> {
     // Without a token, any page the operator visits can reach a loopback gateway, so browsers are kept off it.
-    if (token === undefined && request.headers.get("origin") !== null) {
+    if (grants.length === 0 && request.headers.get("origin") !== null) {
       return json({ error: { name: "StreamdError", message: "Webhooks are not served to browsers without a token" } }, 403);
     }
     if (url.pathname === "/v1/webhooks") {
@@ -583,7 +635,10 @@ export function createGateway(options: GatewayOptions): Gateway {
       }
       const url = new URL(request.url);
       let response: Response | undefined;
-      if (!authorized(request, url)) {
+      const refused = refusal(request, url);
+      if (refused === 403) {
+        response = json({ error: { name: "StreamdError", message: "This token does not open this route" } }, 403);
+      } else if (refused === 401) {
         response = json({ error: { name: "StreamdError", message: "Unauthorized" } }, 401, { "www-authenticate": "Bearer" });
       } else {
         try {

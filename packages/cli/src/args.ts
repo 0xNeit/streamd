@@ -463,8 +463,10 @@ export interface ServeOptions extends Endpoint {
   fromFile?: string;
   /** A SQLite file keeping each topic's events across restarts; never with `fromFile`. */
   db?: string;
-  /** Required unless `listen.host` is loopback. */
+  /** Opens every route. It or `tokenFile` is required unless `listen.host` is loopback. */
   token?: string;
+  /** A JSON file of tokens limited to some routes. */
+  tokenFile?: string;
   allowOrigins?: string[];
   pollInterval?: number;
   maxTopics?: number;
@@ -707,6 +709,7 @@ export const MAX_COMPARE_RANGE = 100_000n;
 const SERVE_OPTIONS = {
   ...READ_OPTIONS,
   "from-file": { type: "string" },
+  "token-file": { type: "string" },
   db: { type: "string" },
   listen: { type: "string" },
   token: { type: "string" },
@@ -1296,6 +1299,8 @@ Options:
                          listens (default: 127.0.0.1:${DEFAULT_SERVE_PORT})
   --token <t>            serve: require it as Authorization: Bearer or ?access_token= (or set
                          ${TOKEN_ENV}); required to listen on a host other than loopback
+  --token-file <file>    serve: JSON { "tokens": [{ "name", "token", "scopes" }] }, each token
+                         opening only its scopes: streams, fetch or webhooks
   --allow-origin <o>     serve: a browser origin given CORS headers and let open WebSockets,
                          repeatable, or * for any
   --from-file <file>     serve: answer from saved tail output instead of a node, each topic starting at
@@ -2261,8 +2266,12 @@ function parseServe(args: string[]): ParsedCommand {
   if (values.token === "") throw new UsageError("--token must not be empty");
   const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
   if (token !== undefined) options.token = token;
+  if (values["token-file"] === "") throw new UsageError("--token-file must not be empty");
+  if (values["token-file"] !== undefined) options.tokenFile = values["token-file"];
   // A gateway spends its node's rate limit and API key for whoever reaches it.
-  else if (!LOOPBACK.test(options.listen.host)) throw new UsageError(`serve needs --token (or ${TOKEN_ENV}) to listen on ${options.listen.host}`);
+  if (token === undefined && options.tokenFile === undefined && !LOOPBACK.test(options.listen.host)) {
+    throw new UsageError(`serve needs --token (or ${TOKEN_ENV}) or --token-file to listen on ${options.listen.host}`);
+  }
   if (values["allow-origin"] !== undefined) options.allowOrigins = values["allow-origin"].map(origin);
   const pollInterval = integer("poll-interval", values["poll-interval"], 1, MAX_TIMEOUT);
   if (pollInterval !== undefined) options.pollInterval = pollInterval;
