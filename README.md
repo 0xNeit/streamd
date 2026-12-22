@@ -6592,6 +6592,29 @@ The range is required and at most 100,000 versions; `--max-pages` (default 10) c
 `--limit` sets the page size. It exits 0 when the nodes agree, 1 when they disagree, a node fails
 or no window was compared, and 2 for bad usage.
 
+### Read through a gateway
+
+`tail`, `query`, `forward`, `store` and `watch` take `--gateway <url>` to read through a running
+[`streamd serve`](#serve-a-gateway) instead of a node, so many commands share its node and API key:
+
+```sh
+streamd serve --token "$TOKEN"
+STREAMD_GATEWAY_TOKEN="$TOKEN" streamd tail --gateway http://127.0.0.1:8787 0x1::fungible_asset::Deposit
+```
+
+- **Sharing.** A `tail` or `watch` with no start follows the gateway's live topic, which every client
+  of the same descriptor shares. If the gateway restarts, that position is gone and the command exits `1`.
+- **Saved positions.** `forward`, `store`, and `tail` or `watch` with `--cursor-file` start at the
+  gateway's head version and read through its node, so they resume after a restart. A cursor saved
+  through a gateway does not work against a node, or the reverse, so give each its own file.
+  `store` names its cursor by the gateway's URL.
+- **Refused**, with exit `2`: the flags that name or count a node (`--network`, `--node-url`,
+  `--api-key`, `--archive`, `--cache`, `--stats`), and what a gateway does not serve (`--from-time`,
+  `--with-names`, `--view`, `store --records` and `--tables`). For a gateway over Sui add `--chain sui`,
+  so descriptors are checked as Sui's.
+- **The token** comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and neither it nor the URL is printed.
+  A URL that carries credentials is refused.
+
 ### Check a node or a gateway
 
 `streamd conformance` runs [`checkAdapter`](#data-sources-and-their-limits) against one source and
@@ -6782,6 +6805,9 @@ const streamd = new StreamdClient({ adapter: new GatewayAdapter({ url: "http://1
 streamd.on(descriptor, (event) => console.log(event));                    // the shared topic
 const recent = await streamd.getEvents(descriptor, { fromVersion: -1000n }); // the gateway's node
 ```
+
+Pass `durable: true` when you save the cursor and resume later. A walk with no start then begins at
+the head version and reads the gateway's node, since a topic's cursor is lost when the gateway restarts.
 
 A walk with no start follows the gateway's topic from its newest event, as its streams do,
 whatever the source would do with no start. A walk with a start, an end, an offset or
