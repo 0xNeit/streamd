@@ -2438,3 +2438,26 @@ describe("parseCommand conformance", () => {
     expect(() => parseCommand(["conformance", ...argv])).toThrow(pattern);
   });
 });
+
+describe("parseCommand forward --replay-speed", () => {
+  const forward = (...argv: string[]) => {
+    const parsed = parseCommand(["forward", "--to", "http://h", ...argv]);
+    if (parsed.command !== "forward") throw new Error("expected a forward command");
+    return parsed.options;
+  };
+  const range = ["--from-version", "1", "--to-version", "9"];
+
+  it("takes a positive number over a closed range", () => {
+    expect(forward(...range, "--replay-speed", "0.5", TYPE).replaySpeed).toBe(0.5);
+    expect(forward(...range, TYPE).replaySpeed).toBeUndefined();
+  });
+
+  it.each(["0", "0.0", "-1", "fast", "1e3", "Infinity", "", "9".repeat(400)])("rejects a speed of %j", (speed) => {
+    expect(() => forward(...range, `--replay-speed=${speed}`, TYPE)).toThrow(/--replay-speed must be a positive number/);
+  });
+
+  it("needs an end, and events that carry a time", () => {
+    expect(() => forward("--from-version", "1", "--replay-speed", "2", TYPE)).toThrow(/needs --to-version/);
+    expect(() => forward(...range, "--replay-speed", "2", "--account", "0x1", "--handle", "0x1::block::BlockResource", "--field", "new_block_events")).toThrow(/carry no time/);
+  });
+});
