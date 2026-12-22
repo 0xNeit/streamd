@@ -402,6 +402,8 @@ export interface MonitorOptions extends Endpoint {
 /** `streamd serve`: the gateway's bind address, access and limits. */
 export interface ServeOptions extends Endpoint {
   listen: { host: string; port: number };
+  /** Saved `tail` output every read is answered from, with no node; never with node flags or `webhooks`. */
+  fromFile?: string;
   /** Required unless `listen.host` is loopback. */
   token?: string;
   allowOrigins?: string[];
@@ -605,6 +607,7 @@ export const MAX_COMPARE_RANGE = 100_000n;
 
 const SERVE_OPTIONS = {
   ...READ_OPTIONS,
+  "from-file": { type: "string" },
   listen: { type: "string" },
   token: { type: "string" },
   "allow-origin": { type: "string", multiple: true },
@@ -894,6 +897,7 @@ export const USAGE = `Usage:
   streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] (<address> | <address>::<module>)...
   streamd compare --against <url> --from-version <n> --to-version <n> [options] <eventType>...
   streamd monitor --node-url <url> --node-url <url>... [options] [<eventType>...]
+  streamd serve --from-file <tail.jsonl> [--listen <[host:]port>] [options]
   streamd serve [--listen <[host:]port>] [--token <t>] [--allow-origin <origin>]... [options]
   streamd coverage <package> [--format pretty] -- <command> [<arg>...]
 
@@ -1153,6 +1157,8 @@ Options:
                          ${TOKEN_ENV}); required to listen on a host other than loopback
   --allow-origin <o>     serve: a browser origin given CORS headers and let open WebSockets,
                          repeatable, or * for any
+  --from-file <file>     serve: answer from saved tail output instead of a node, each topic starting at
+                         the beginning of the file
   --max-topics <n>       serve: most descriptors followed at once (default: 32)
   --max-connections <n>  serve: most open streams, SSE and WebSocket (default: 1000)
   --webhooks <file>      serve: enable /v1/webhooks, keeping registered webhooks and their
@@ -1899,12 +1905,21 @@ function parseServe(args: string[]): ParsedCommand {
   const { values, positionals } = wrap(() => parseArgs({ args, options: SERVE_OPTIONS, allowPositionals: true, strict: true }));
   if (values.help) return { command: "help" };
   if (positionals.length > 0) throw new UsageError("serve takes no event types: clients name what they follow");
+  if (values["from-file"] !== undefined) {
+    if (values["from-file"] === "") throw new UsageError("--from-file must not be empty");
+    for (const flag of ["chain", "network", "node-url", "archive", "api-key", "stats"] as const) {
+      if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --from-file, which reads no node`);
+    }
+    // A webhook's saved cursor would be a position in the file, wrong for a node read later.
+    if (values.webhooks !== undefined) throw new UsageError("--webhooks cannot be combined with --from-file");
+  }
   const sui = chain(values.chain);
   const options: ServeOptions = {
     ...endpoint(values, sui),
     listen: values.listen === undefined ? { host: "127.0.0.1", port: DEFAULT_SERVE_PORT } : listenAddress(values.listen),
   };
   withKey(options, values["api-key"]);
+  if (values["from-file"] !== undefined) options.fromFile = values["from-file"];
   if (values.token === "") throw new UsageError("--token must not be empty");
   const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
   if (token !== undefined) options.token = token;
