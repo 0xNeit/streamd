@@ -2509,3 +2509,29 @@ describe("parseCommand --view", () => {
     expect(() => parseCommand(["forward", "--to", "http://h", "--view", "0x1::a::b", TYPE])).toThrow();
   });
 });
+
+describe("parseCommand alert --dry-run", () => {
+  const dry = (...argv: string[]) => parseCommand(["alert", "--rules", "r.json", "--dry-run", ...argv]);
+
+  it("reads a range, to the head by default", () => {
+    expect(dry("--from-version", "5")).toEqual({ command: "backtest", options: { network: "mainnet", rules: "r.json", fromVersion: 5n, toVersion: "head" } });
+    expect(dry("--from-version", "5", "--to-version", "9")).toMatchObject({ options: { toVersion: 9n } });
+    expect(dry("--from-time", "1h", "--to-version", "head")).toMatchObject({ options: { fromTime: expect.any(BigInt), toVersion: "head" } });
+  });
+
+  it("needs a start, and a range that is not backwards", () => {
+    expect(() => dry()).toThrow(/--dry-run needs --from-version or --from-time/);
+    expect(() => dry("--from-version", "5", "--to-version", "4")).toThrow(/must not be below/);
+  });
+
+  it.each([["--to", "http://h/?t=s3cret"], ["--cursor-file", "c"], ["--retries", "1"], ["--timeout", "1"], ["--header", "a: b"], ["--secret", "s3cret"], ["--poll-interval", "1"]])(
+    "refuses %s without printing its value",
+    (flag, value) => {
+      expect(() => dry("--from-version", "5", flag, value)).toThrow(`${flag} cannot be combined with --dry-run, which sends and saves nothing`);
+    },
+  );
+
+  it("refuses --to-version on a live run", () => {
+    expect(() => parseCommand(["alert", "--rules", "r.json", "--to", "http://h", "--to-version", "9"])).toThrow(/--to-version needs --dry-run/);
+  });
+});

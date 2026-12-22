@@ -10,6 +10,7 @@ import { parseCommand, USAGE, UsageError } from "./args.js";
 import type {
   ActivityCommandOptions,
   AlertOptions,
+  BacktestOptions,
   BalancesCommandOptions,
   CheckOptions,
   CodegenOptions,
@@ -44,7 +45,7 @@ import type {
   UpgradesCommandOptions,
   WatchCommandOptions,
 } from "./args.js";
-import { runAlert } from "./alert.js";
+import { runAlert, runBacktest } from "./alert.js";
 import { parseRules } from "./alert-rules.js";
 import type { AlertRule } from "./alert-rules.js";
 import { runBalances } from "./balances.js";
@@ -61,6 +62,7 @@ import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
 import { generateEventTypes } from "@streamd/codegen";
 import { MemoryAdapter, StreamdClient } from "@streamd/core";
+import type { CachingAdapterOptions } from "@streamd/core";
 import { GatewayAdapter } from "@streamd/gateway";
 import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
@@ -114,7 +116,7 @@ function interruptible(): AbortController {
   return controller;
 }
 
-async function setup(endpoint: Endpoint, cache?: PageCache, counts = stats) {
+async function setup(endpoint: Endpoint, cache?: CachingAdapterOptions, counts = stats) {
   const controller = interruptible();
   const chain = await chainFor(endpoint, cache, counts);
   return { chain, client: chain.client(), controller };
@@ -134,21 +136,45 @@ async function forward(options: ForwardOptions): Promise<number> {
   }
 }
 
-async function alert(options: AlertOptions): Promise<number> {
+/** The rules in `options.rules`, or undefined once the reason they cannot be used is reported. */
+function loadRules(options: AlertOptions | BacktestOptions): AlertRule[] | undefined {
   let text: string;
-  let rules: AlertRule[];
   try {
     text = readFileSync(options.rules, "utf8");
   } catch (err) {
     process.stderr.write(`streamd: cannot read rules file: ${message(err)}\n`);
-    return 1;
+    return undefined;
   }
   try {
-    rules = parseRules(text, options.rules, options.chain === "sui");
+    return parseRules(text, options.rules, options.chain === "sui");
   } catch (err) {
     process.stderr.write(`streamd: ${message(err)}\n`);
-    return 1;
+    return undefined;
   }
+}
+
+async function backtest(options: BacktestOptions): Promise<number> {
+  const rules = loadRules(options);
+  if (rules === undefined) return 1;
+  // In memory only: rules over one descriptor read the same range, so later ones reuse its settled pages.
+  const { client, controller } = await setup(options, {});
+  const out = stdout(controller);
+  try {
+    const code = await runBacktest(options, rules, {
+      client,
+      write: out.write,
+      error: (message) => process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    });
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function alert(options: AlertOptions): Promise<number> {
+  const rules = loadRules(options);
+  if (rules === undefined) return 1;
   const { client, controller } = await setup(options);
   try {
     return await runAlert(options, rules, {
@@ -751,6 +777,7 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   }
   if (parsed.command === "store-admin") return storeAdmin(parsed.options);
   if (parsed.command === "alert") return alert(parsed.options);
+  if (parsed.command === "backtest") return backtest(parsed.options);
   if (parsed.command === "check") return check(parsed.options);
   if (parsed.command === "record") return withCache(parsed.options, (cache) => record(parsed.options, cache));
   if (parsed.command === "query") return withCache(parsed.options, (cache) => query(parsed.options, cache));

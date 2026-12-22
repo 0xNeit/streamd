@@ -108,6 +108,15 @@ export interface AlertOptions extends Endpoint {
   pollInterval?: number;
 }
 
+/** `alert --dry-run`: the same rules over a closed range, printed rather than sent. */
+export interface BacktestOptions extends Endpoint {
+  rules: string;
+  /** The parser sets exactly one of this and `fromTime`. */
+  fromVersion?: bigint;
+  fromTime?: bigint;
+  toVersion: bigint | "head";
+}
+
 export interface StoreOptions extends SourceOptions {
   /** SQLite file to write; the parser sets exactly one of this and `postgres`. */
   db?: string;
@@ -471,6 +480,7 @@ export type ParsedCommand =
   | { command: "tail"; options: TailOptions }
   | { command: "forward"; options: ForwardOptions }
   | { command: "alert"; options: AlertOptions }
+  | { command: "backtest"; options: BacktestOptions }
   | { command: "store"; options: StoreOptions }
   | { command: "store-records"; options: StoreRecordsOptions }
   | { command: "store-tables"; options: StoreTablesOptions }
@@ -581,7 +591,9 @@ const ALERT_OPTIONS = {
   ...FROM_TIME,
   ...DELIVERY_OPTIONS,
   rules: { type: "string" },
+  "dry-run": { type: "boolean" },
   "from-version": { type: "string" },
+  "to-version": { type: "string" },
   "poll-interval": { type: "string" },
   help: { type: "boolean", short: "h" },
 } as const;
@@ -911,6 +923,7 @@ export const USAGE = `Usage:
   streamd forward --to nats://<host> --subject <name> [options] <eventType>...
   streamd forward --to kafka://<host> --topic <name> [options] <eventType>...
   streamd alert --rules <file> --to <url> [options]
+  streamd alert --rules <file> --dry-run (--from-version <n> | --from-time <t>) [options]
   streamd store --db <file> [options] <eventType>...
   streamd store --db <file> --account <address> [...]
   streamd store --postgres <url> [options] <eventType>...
@@ -959,7 +972,8 @@ alert follows the rules in a JSON file, each a descriptor or a transfers, swaps
 or sales record source, a filter, window and
 count, sum or anomaly threshold, and POSTs a signed alert to a webhook the first
 time a window of chain time crosses its threshold or leaves its baseline's
-band, saving each rule's position and open window to a cursor file.
+band, saving each rule's position and open window to a cursor file. With
+--dry-run it prints the alerts a past range would have sent, and sends nothing.
 store follows matching events into a SQLite file, or a Postgres database
 with --postgres, resuming from the cursor saved there when run again.
 store stats, prune and cursors read and tidy such a database: its counts and
@@ -1120,6 +1134,8 @@ Options:
                          record, query, inspect: stop after n;
                          compare, conformance: page size; monitor: rounds
   --rules <file>         alert: the rules file (required)
+  --dry-run              alert: print the alerts of a past range up to --to-version (default
+                         head) instead of sending any
   --to <url>             forward, alert: webhook URL (http or https, required); positions:
                          webhook for crossing alerts (optional); forward also
                          takes redis://[user:password@]host[:port][/db] or rediss:// (TLS),
@@ -1695,11 +1711,36 @@ function webhookFlags(values: DeliveryFlags) {
   return options;
 }
 
+type AlertFlags = ReturnType<typeof parseArgs<{ options: typeof ALERT_OPTIONS }>>["values"];
+
+function parseBacktest(values: AlertFlags, rules: string, sui: boolean): ParsedCommand {
+  const flag = ([...Object.keys(DELIVERY_OPTIONS), "poll-interval"] as (keyof AlertFlags)[]).find((f) => values[f] !== undefined);
+  if (flag !== undefined) throw new UsageError(`--${flag} cannot be combined with --dry-run, which sends and saves nothing`);
+  const fromVersion = version(values["from-version"]);
+  const fromTime = startTime(values);
+  if (fromVersion === undefined && fromTime === undefined) throw new UsageError("--dry-run needs --from-version or --from-time");
+  const toVersion = values["to-version"] === "head" ? "head" : (version(values["to-version"], "to-version") ?? "head");
+  if (toVersion !== "head" && fromVersion !== undefined && toVersion < fromVersion) {
+    throw new UsageError("--to-version must not be below --from-version");
+  }
+  const options: BacktestOptions = {
+    ...endpoint(values, sui),
+    rules,
+    toVersion,
+    ...(fromVersion !== undefined && { fromVersion }),
+    ...(fromTime !== undefined && { fromTime }),
+  };
+  withKey(options, values["api-key"]);
+  return { command: "backtest", options };
+}
+
 function parseAlert(args: string[]): ParsedCommand {
   const { values } = wrap(() => parseArgs({ args, options: ALERT_OPTIONS, allowPositionals: false, strict: true }));
   if (values.help) return { command: "help" };
   if (values.rules === undefined || values.rules === "") throw new UsageError("alert needs --rules <file>");
   const sui = chain(values.chain);
+  if (values["dry-run"]) return parseBacktest(values, values.rules, sui);
+  if (values["to-version"] !== undefined) throw new UsageError("--to-version needs --dry-run: alert follows new events");
   const options: AlertOptions = {
     ...endpoint(values, sui),
     rules: values.rules,
