@@ -489,6 +489,8 @@ export interface CodegenOptions extends Endpoint {
   arbitraries?: boolean;
   /** Also write a table spec per event type and its DDL in this SQL dialect. */
   sql?: "sqlite" | "postgres";
+  /** Write a JSON Schema document instead of TypeScript; never with the three above. */
+  jsonSchema?: true;
   /** Compare with `out` instead of writing it; set only with `out`. */
   check?: boolean;
   /** Keep `out` current as publishes land; set only with `out`, never with `check` or Sui. */
@@ -928,6 +930,7 @@ const CODEGEN_OPTIONS = {
   out: { type: "string" },
   validators: { type: "boolean" },
   arbitraries: { type: "boolean" },
+  "json-schema": { type: "boolean" },
   sql: { type: "string" },
   check: { type: "boolean" },
   watch: { type: "boolean" },
@@ -992,7 +995,7 @@ export const USAGE = `Usage:
   streamd name <name | address>
   streamd check <eventType>...
   streamd record --from-version <n> --to-version <n> [--out <file>] [--cache <file>] <eventType>...
-  streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] (<address> | <address>::<module>)...
+  streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] [--json-schema] (<address> | <address>::<module>)...
   streamd conformance [--gateway <url>] [--from-version <n>] [options] <eventType>...
   streamd compare --against <url> --from-version <n> --to-version <n> [options] <eventType>...
   streamd monitor --node-url <url> --node-url <url>... [options] [<eventType>...]
@@ -1248,6 +1251,7 @@ Options:
                          decimal strings
   --validators           codegen: also write an is<Type> runtime check per type
   --arbitraries          codegen: also write an arbitrary<Type>(rng) random payload generator
+  --json-schema          codegen: write a JSON Schema of the events instead of TypeScript
                          per type, a seeded streamdRng and streamdEvent for MemoryAdapter
   --sql <dialect>        codegen: also write streamdTables, a table per event type with a
                          column per field, and streamdSchema, its sqlite or postgres DDL;
@@ -2735,6 +2739,11 @@ function parseCodegen(args: string[]): ParsedCommand {
   if (values.sql !== undefined) {
     if (values.sql !== "sqlite" && values.sql !== "postgres") throw new UsageError(`--sql must be sqlite or postgres: ${values.sql}`);
     options.sql = values.sql;
+  }
+  if (values["json-schema"]) {
+    const other = (["validators", "arbitraries", "sql"] as const).find((flag) => values[flag] !== undefined);
+    if (other !== undefined) throw new UsageError(`--json-schema writes no TypeScript, so it cannot be combined with --${other}`);
+    options.jsonSchema = true;
   }
   if (values.check) {
     if (options.out === undefined) throw new UsageError("--check needs --out <file> to compare with");
