@@ -5,7 +5,7 @@ import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { MemoryAdapter, StreamdClient, StreamdError, StreamdTransactionError, type MoveEventType, type Transfer } from "@streamd/core";
 import { SuiClient } from "@streamd/sui";
 import { LONG, digest, fakeLedger, withTransfers, type FakeListed } from "../../sui/tests/helpers.js";
-import { StreamdProvider, useBalances, useTransactionEvents, useTransfers } from "../src/index.js";
+import { StreamdProvider, useActivity, useBalances, useTransactionEvents, useTransfers } from "../src/index.js";
 import type { UseBalancesResult, UseEventsResult, UseTransactionEventsResult } from "../src/index.js";
 import { render, unmount, waitFor } from "./render.js";
 
@@ -44,6 +44,23 @@ describe("hooks over a SuiClient", () => {
       { asset: SUI, amount: 4n, from: BOB, to: ALICE },
     ]);
     expect(results.at(-1)!.status).toBe("live");
+    await unmount(root);
+    client.destroy();
+  });
+
+  it("useActivity follows a Sui address's transactions, eventless ones included", async () => {
+    const client = suiClient();
+    let result: ReturnType<typeof useActivity> | undefined;
+    function Feed() {
+      result = useActivity(BOB, { client, fromVersion: 0n });
+      return null;
+    }
+    const root = await render(createElement(Feed));
+    await waitFor(() => expect(result!.events).toHaveLength(2));
+    expect(result!.events.map((e) => [e.data.direction, e.data.balanceChanges])).toEqual([
+      ["received", [{ asset: SUI, delta: 10n }]],
+      ["received", [{ asset: SUI, delta: -4n }]],
+    ]);
     await unmount(root);
     client.destroy();
   });
