@@ -1,4 +1,4 @@
-import { StreamdError, requireEventTables } from "@streamd/core";
+import { StreamdError, checkpointedSubscription, requireEventTables } from "@streamd/core";
 import type {
   EventCallback,
   EventDescriptor,
@@ -13,7 +13,7 @@ import type {
   SubscriptionOptions,
   Transfer,
 } from "@streamd/core";
-import type { PostgresEventStore, StoreCheckpoint, StoredSale, StoredSwap } from "./store.js";
+import type { PostgresEventStore, StoredSale, StoredSwap } from "./store.js";
 
 export interface StoreEventsOptions extends SubscriptionOptions {
   /** The name the subscription's cursor is saved under, so a restart resumes from it. */
@@ -44,11 +44,6 @@ export interface SaleClient<O extends SubscriptionOptions = SubscriptionOptions>
 /** The client's own `sales()` options, plus the `name` its cursor is saved under. */
 export type StoreSalesOptions<O extends SubscriptionOptions = SubscriptionOptions> = O & { name: string };
 
-const SAVE_RETRY_MS = 10;
-const CURSOR_SAVE_INTERVAL_MS = 5_000;
-const DISPOSE: typeof Symbol.dispose = (Symbol.dispose ?? Symbol.for("Symbol.dispose")) as typeof Symbol.dispose;
-const ASYNC_DISPOSE: typeof Symbol.asyncDispose = (Symbol.asyncDispose ?? Symbol.for("Symbol.asyncDispose")) as typeof Symbol.asyncDispose;
-
 // Transfer cursors are saved apart from event cursors of the same name.
 const TRANSFER_CURSOR_PREFIX = "transfers:";
 const SWAP_CURSOR_PREFIX = "swaps:";
@@ -60,9 +55,6 @@ const POINTS_CURSOR_PREFIX = "points:";
 export type StorePointsOptions<TEvent = StreamdEvent> = Omit<ReduceOptions<PointsState, unknown, TEvent>, "cursor"> & {
   name: string;
 };
-
-type Write = (events: StreamdEvent[], checkpoint: StoreCheckpoint) => Promise<void>;
-type Subscribe = (deliver: (events: StreamdEvent[]) => Promise<void>, options: SubscriptionOptions) => Subscription;
 
 /**
  * An `onBatch` subscription writing each batch to `store` together with the
@@ -86,7 +78,7 @@ export async function storeEvents(
   const { name, ...listener } = options;
   // A resource change carries only its type, so the address comes from the descriptor.
   const written = descriptor?.kind === "resource" ? { accountAddress: descriptor.accountAddress } : undefined;
-  return sink(
+  return checkpointedSubscription(
     store,
     name,
     listener,
@@ -110,7 +102,7 @@ export async function storeTransfers<O extends SubscriptionOptions>(
   const { name, ...listener } = options;
   if (typeof name !== "string" || name === "") throw new StreamdError("storeTransfers needs a name to save its cursor under");
   // One statement per record, since transfers() delivers one at a time.
-  return sink(
+  return checkpointedSubscription(
     store,
     TRANSFER_CURSOR_PREFIX + name,
     listener,
@@ -131,7 +123,7 @@ export async function storeSwaps<O extends SubscriptionOptions>(
 ): Promise<Subscription> {
   const { name, ...listener } = options;
   if (typeof name !== "string" || name === "") throw new StreamdError("storeSwaps needs a name to save its cursor under");
-  return sink(
+  return checkpointedSubscription(
     store,
     SWAP_CURSOR_PREFIX + name,
     listener,
@@ -152,7 +144,7 @@ export async function storeSales<O extends SubscriptionOptions>(
 ): Promise<Subscription> {
   const { name, ...listener } = options;
   if (typeof name !== "string" || name === "") throw new StreamdError("storeSales needs a name to save its cursor under");
-  return sink(
+  return checkpointedSubscription(
     store,
     SALE_CURSOR_PREFIX + name,
     listener,
@@ -178,7 +170,7 @@ export async function storeTables(
   if (typeof name !== "string" || name === "") throw new StreamdError("storeTables needs a name to save its cursor under");
   const eventType = requireEventTables(tables).map((t) => t.eventType);
   await store.writeTables(tables, []);
-  return sink(
+  return checkpointedSubscription(
     store,
     TABLE_CURSOR_PREFIX + name,
     listener,
@@ -248,151 +240,4 @@ export async function storePoints<TEvent extends StreamdEvent>(
   });
   ready.catch(() => {});
   return Object.create(reduction, { ready: { value: ready } });
-}
-
-async function sink(
-  store: PostgresEventStore,
-  name: string,
-  listener: SubscriptionOptions,
-  write: Write,
-  subscribe: Subscribe,
-): Promise<Subscription> {
-  const cursor = listener.cursor ?? (await store.readCursor(name));
-  // These run off the poller's stack, so route throws as it does: to onError,
-  // and a throw from onError itself to an uncaught error on a microtask.
-  const report = (error: Error) => {
-    try {
-      listener.onError?.(error);
-    } catch (thrown) {
-      queueMicrotask(() => {
-        throw thrown;
-      });
-    }
-  };
-  let lastSaved = cursor;
-  let saving = false;
-  let failed = false;
-  let stopped = false;
-  let inflight: Promise<void> = Promise.resolve();
-  const saveCursor = (target: string | undefined): Promise<void> => {
-    if (failed || stopped || target === undefined || target === lastSaved) return inflight;
-    const next = inflight.then(async () => {
-      if (failed || stopped || target === lastSaved) return;
-      try {
-        await store.write([], { name, cursor: target });
-        lastSaved = target;
-      } catch {
-        // The cursor saved with the batch stands; resuming there only redelivers it.
-      }
-    });
-    inflight = next;
-    return next;
-  };
-  const subscription: Subscription = subscribe(
-    async (events) => {
-      const before = subscription.cursor;
-      try {
-        await write(events, { name, cursor: before });
-        if (before !== undefined) lastSaved = before;
-      } catch (err) {
-        failed = true;
-        clearInterval(timer);
-        // Pausing stops the cursor moving past this batch and still lets the
-        // rejection reach onError, which an ended subscription would drop. It
-        // then ends, because a resumed one would skip the batch it has marked
-        // seen; on a timer, since the poller sees the rejection a microtask later.
-        subscription.pause();
-        setTimeout(() => subscription.unsubscribe(), 0);
-        throw err;
-      }
-      // The poller moves its cursor past this page once the page's last
-      // delivery settles; a timer usually runs after that. Saving that cursor
-      // means a relative or head start never re-resolves after the first
-      // batch. One pending save covers every write of a page, and waits while
-      // a later write, async predicate or view holds the cursor where it was.
-      if (saving) return;
-      saving = true;
-      const save = () => {
-        if (stopped || failed) {
-          saving = false;
-          return;
-        }
-        if (subscription.active && subscription.cursor === before) {
-          setTimeout(save, SAVE_RETRY_MS);
-          return;
-        }
-        saving = false;
-        void saveCursor(subscription.cursor);
-      };
-      setTimeout(save, 0);
-    },
-    {
-      ...listener,
-      cursor,
-      onCaughtUp: () => {
-        // Every page so far is stored, so the live cursor is safe to save. A
-        // failed save reaches onError, and onCaughtUp is still called.
-        const cur = subscription.cursor;
-        const writeCatchUp = inflight.then(async () => {
-          if (failed || cur === undefined) return;
-          try {
-            await store.write([], { name, cursor: cur });
-            lastSaved = cur;
-          } catch (err: unknown) {
-            report(new StreamdError("Saving the cursor on catching up failed", err));
-          }
-        });
-        inflight = writeCatchUp;
-        void writeCatchUp.then(() => {
-          try {
-            listener.onCaughtUp?.();
-          } catch (err) {
-            report(new StreamdError("onCaughtUp threw", err));
-          }
-        });
-      },
-    },
-  );
-  const timer = setInterval(() => {
-    if (stopped || (!subscription.active && !subscription.paused)) {
-      clearInterval(timer);
-      return;
-    }
-    if (!failed && !saving && subscription.active) void saveCursor(subscription.cursor);
-  }, CURSOR_SAVE_INTERVAL_MS);
-  timer.unref?.();
-
-  const stopOnly = () => {
-    clearInterval(timer);
-    subscription.unsubscribe();
-    void saveCursor(subscription.cursor).finally(() => {
-      stopped = true;
-    });
-  };
-  return {
-    id: subscription.id,
-    get active() {
-      return subscription.active;
-    },
-    get paused() {
-      return subscription.paused;
-    },
-    get cursor() {
-      return subscription.cursor;
-    },
-    get status() {
-      return subscription.status;
-    },
-    caughtUp: subscription.caughtUp,
-    pause: () => subscription.pause(),
-    resume: () => subscription.resume(),
-    unsubscribe: stopOnly,
-    [DISPOSE]: stopOnly,
-    [ASYNC_DISPOSE]: async () => {
-      clearInterval(timer);
-      await subscription[ASYNC_DISPOSE]();
-      await saveCursor(subscription.cursor);
-      stopped = true;
-    },
-  };
 }

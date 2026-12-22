@@ -60,7 +60,9 @@ TypeScript types:
 - `@streamd/testing` (`packages/testing`) - start or attach to an Aptos localnet, publish Move
   packages to it and assert their events. Needs the `aptos` CLI. See
   [Test against a localnet](#test-against-a-localnet).
-- `@streamd/store-indexeddb` (`packages/store-indexeddb`) - `IndexedDbPageStore`, which keeps
+- `@streamd/store-indexeddb` (`packages/store-indexeddb`) - `IndexedDbEventStore`, which keeps
+  followed events in the browser ([Store events in the browser](#store-events-in-the-browser)), and
+  `IndexedDbPageStore`, which keeps
   `CachingAdapter`'s settled pages in the browser's IndexedDB. See
   [History the fullnode has pruned](#history-the-fullnode-has-pruned).
 - `@streamd/receiver` (`packages/receiver`) - receive `streamd forward` webhooks and
@@ -4417,6 +4419,39 @@ lands in `data`.
 `SqliteDedupStore` keeps the event ids a webhook receiver has handled, for
 `@streamd/receiver`'s `createReceiver`; see
 [Forward events to a webhook](#forward-events-to-a-webhook).
+
+## Store events in the browser
+
+`IndexedDbEventStore` from `@streamd/store-indexeddb` keeps the events an app follows in the browser, so
+a reload resumes where it stopped and past events read back with no network:
+
+```ts
+import { AptosClient } from "@streamd/aptos";
+import { StreamdClient } from "@streamd/core";
+import { IndexedDbEventStore, IndexedDbStoreAdapter, storeEvents } from "@streamd/store-indexeddb";
+
+const descriptor = { kind: "module", eventType: "0x1::fungible_asset::Deposit" } as const;
+const store = new IndexedDbEventStore({ namespace: "aptos-mainnet" });
+
+const sub = await storeEvents(new AptosClient({ aptos }), store, descriptor, { name: "deposits" });
+
+const offline = new StreamdClient({ adapter: new IndexedDbStoreAdapter(store) });
+const recent = await offline.getEvents(descriptor, { fromVersion: "earliest", orderBy: "desc", limit: 20 });
+```
+
+- **Resuming.** Each batch and the cursor under `name` land in one transaction, so a closed tab loses
+  and repeats nothing. A saved cursor beats any start you give, except `cursor`. Two tabs storing the
+  same descriptor write the same rows and do the reads twice; `TabSharedAdapter` shares the reads.
+- **What it serves.** `module` descriptors, a type without arguments matching every instantiation, and
+  `eventsAt`'s lookup by version. It holds only what your subscriptions caught, so an event type you
+  never stored reads as empty.
+- **Room.** The browser caps an origin's storage. A write past the cap rejects naming the quota, which
+  reaches `onError` and stops the subscription with its cursor unmoved. Call
+  `store.prune({ beforeVersion })` to stay under it: a read below that version then fails with a `410`
+  instead of looking empty. The browser may also evict everything unless the app calls
+  `navigator.storage.persist()`.
+- **Forgetting.** `store.clear()` deletes events, cursors and the pruned edge, for example on sign-out.
+  Each `namespace` is its own database, `streamd-events-<namespace>`: use one per network.
 
 ## Store events in Postgres
 

@@ -1,7 +1,7 @@
 import { StreamdError, type PageStore } from "@streamd/core";
+import { Connection, failure, request } from "./idb.js";
 
 const DATABASE = "streamd-pages";
-const VERSION = 1;
 const STORE = "pages";
 const KEY_INDEX = "key";
 // Every write keeps the page count here, since count() walks the whole store.
@@ -70,20 +70,11 @@ export interface IndexedDbPageStoreOptions {
   indexedDB?: IdbFactoryLike;
 }
 
-function failure(what: string, error: unknown): StreamdError {
-  const name = (error as { name?: unknown } | null)?.name;
-  if (name === "QuotaExceededError") {
-    return new StreamdError(`IndexedDB ${what} failed: the origin's storage quota is exhausted`, { cause: error });
-  }
-  return new StreamdError(`IndexedDB ${what} failed`, { cause: error });
-}
-
 /** A `PageStore` for `CachingAdapter`, over the browser's IndexedDB. */
 export class IndexedDbPageStore implements PageStore {
   private readonly namespace: string;
   private readonly maxEntries?: number;
-  private readonly factory?: IdbFactoryLike;
-  private db?: Promise<IdbDatabaseLike>;
+  private readonly connection: Connection;
 
   constructor(options: IndexedDbPageStoreOptions) {
     const { namespace, maxEntries, indexedDB } = options ?? {};
@@ -93,17 +84,17 @@ export class IndexedDbPageStore implements PageStore {
     if (maxEntries !== undefined && (!Number.isSafeInteger(maxEntries) || maxEntries < 1)) {
       throw new StreamdError(`Invalid maxEntries: ${String(maxEntries)} (expected a positive integer)`);
     }
-    if (indexedDB !== undefined && typeof indexedDB?.open !== "function") {
-      throw new StreamdError("Expected an IndexedDB factory with open()");
-    }
     this.namespace = namespace;
     this.maxEntries = maxEntries;
-    // Resolved here but checked on use, so a store built during server rendering throws nothing.
-    this.factory = indexedDB ?? (globalThis as { indexedDB?: IdbFactoryLike }).indexedDB;
+    this.connection = new Connection(DATABASE, indexedDB, (db) => {
+      if (!db.objectStoreNames.contains(STORE)) {
+        db.createObjectStore(STORE, { autoIncrement: true }).createIndex(KEY_INDEX, KEY_INDEX, { unique: true });
+      }
+    });
   }
 
   async get(key: string): Promise<string | undefined> {
-    const tx = (await this.open()).transaction(STORE, "readonly");
+    const tx = (await this.connection.open()).transaction(STORE, "readonly");
     const record = await request(tx.objectStore(STORE).index(KEY_INDEX).get(this.scoped(key)), "read");
     const page = (record as { page?: unknown } | undefined)?.page;
     return typeof page === "string" ? page : undefined;
@@ -111,7 +102,7 @@ export class IndexedDbPageStore implements PageStore {
 
   async set(key: string, page: string): Promise<void> {
     const scoped = this.scoped(key);
-    const tx = (await this.open()).transaction(STORE, "readwrite");
+    const tx = (await this.connection.open()).transaction(STORE, "readwrite");
     // A quota failure arrives as the transaction's abort, not on any request.
     const done = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
@@ -143,47 +134,4 @@ export class IndexedDbPageStore implements PageStore {
   private scoped(key: string): string {
     return `${this.namespace}\n${key}`;
   }
-
-  private open(): Promise<IdbDatabaseLike> {
-    this.db ??= openDatabase(this.factory).then(
-      (db) => {
-        // Another tab upgrading the database waits until every connection closes.
-        db.onversionchange = () => {
-          db.close();
-          this.db = undefined;
-        };
-        db.onclose = () => {
-          this.db = undefined;
-        };
-        return db;
-      },
-      (err: unknown) => {
-        this.db = undefined;
-        throw err;
-      },
-    );
-    return this.db;
-  }
-}
-
-function request<T>(req: IdbRequestLike<T>, what: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(failure(what, req.error));
-  });
-}
-
-function openDatabase(factory: IdbFactoryLike | undefined): Promise<IdbDatabaseLike> {
-  if (factory === undefined) return Promise.reject(new StreamdError("IndexedDB is not available here"));
-  return new Promise((resolve, reject) => {
-    const req = factory.open(DATABASE, VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE)) {
-        db.createObjectStore(STORE, { autoIncrement: true }).createIndex(KEY_INDEX, KEY_INDEX, { unique: true });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(failure("open", req.error));
-  });
 }

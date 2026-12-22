@@ -215,3 +215,5 @@ export type {
   TransactionSimulation,
   ViewRequest,
 } from "./types.js";
+export { checkpointedSubscription } from "./checkpoint.js";
+export type { Checkpoint, CheckpointStore } from "./checkpoint.js";
