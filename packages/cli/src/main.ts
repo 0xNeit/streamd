@@ -11,6 +11,7 @@ import type {
   ActivityCommandOptions,
   AlertOptions,
   BacktestOptions,
+  CountOptions,
   BalancesCommandOptions,
   CheckOptions,
   CodegenOptions,
@@ -74,6 +75,7 @@ import { runHandles } from "./handles.js";
 import { runInspect } from "./inspect.js";
 import { runMonitor, serveMetrics } from "./monitor.js";
 import { runName } from "./name.js";
+import { runCount } from "./count.js";
 import { runGrouped } from "./group.js";
 import { runQuery } from "./query.js";
 import { runRecord, writeAtomically } from "./record.js";
@@ -328,6 +330,22 @@ async function query(options: QueryOptions, cache?: PageCache): Promise<number> 
     };
     const { byTransaction } = options;
     const code = await (byTransaction === undefined ? runQuery(options, io) : runGrouped({ ...options, byTransaction }, io));
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function count(options: CountOptions): Promise<number> {
+  const { client, controller } = await setup(options);
+  const out = stdout(controller);
+  try {
+    const code = await runCount(options, {
+      client,
+      write: out.write,
+      error: (message) => process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    });
     return out.exitCode(code);
   } finally {
     client.destroy();
@@ -783,6 +801,7 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   if (parsed.command === "store-admin") return storeAdmin(parsed.options);
   if (parsed.command === "alert") return alert(parsed.options);
   if (parsed.command === "backtest") return backtest(parsed.options);
+  if (parsed.command === "count") return count(parsed.options);
   if (parsed.command === "check") return check(parsed.options);
   if (parsed.command === "record") return withCache(parsed.options, (cache) => record(parsed.options, cache));
   if (parsed.command === "query") return withCache(parsed.options, (cache) => query(parsed.options, cache));

@@ -212,6 +212,21 @@ export interface QueryOptions extends Endpoint, NameLookup, ViewRead, Grouping {
   cache?: string;
 }
 
+/** `count`: a closed range folded into totals. */
+export interface CountOptions extends Endpoint {
+  descriptor: EventDescriptor;
+  /** Exactly one of `fromVersion` and `fromTime` is set. */
+  fromVersion?: bigint;
+  fromTime?: bigint;
+  toVersion: bigint | "head";
+  filter?: CliFilter;
+  decode?: string[];
+  /** Dotted path of the integer field to total. */
+  sum?: string;
+  /** Dotted path of the field whose values split the totals. */
+  groupBy?: string;
+}
+
 /** A record command's walk: bounded when `toVersion` is set, otherwise followed. */
 export interface RecordWalkOptions extends Endpoint {
   fromVersion?: bigint;
@@ -486,6 +501,7 @@ export type ParsedCommand =
   | { command: "forward"; options: ForwardOptions }
   | { command: "alert"; options: AlertOptions }
   | { command: "backtest"; options: BacktestOptions }
+  | { command: "count"; options: CountOptions }
   | { command: "store"; options: StoreOptions }
   | { command: "store-records"; options: StoreRecordsOptions }
   | { command: "store-tables"; options: StoreTablesOptions }
@@ -559,6 +575,18 @@ const SOURCE_OPTIONS = {
 const GROUP_OPTIONS = { "by-transaction": { type: "boolean" } } as const;
 const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
+
+const COUNT_OPTIONS = {
+  ...DESCRIPTOR_OPTIONS,
+  ...FILTER_OPTIONS,
+  ...READ_OPTIONS,
+  ...FROM_TIME,
+  "from-version": { type: "string" },
+  "to-version": { type: "string" },
+  sum: { type: "string" },
+  "group-by": { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
 
 const TAIL_OPTIONS = {
   ...GROUP_OPTIONS,
@@ -930,6 +958,7 @@ export const USAGE = `Usage:
   streamd forward --to redis://<host> --stream <key> [options] <eventType>...
   streamd forward --to nats://<host> --subject <name> [options] <eventType>...
   streamd forward --to kafka://<host> --topic <name> [options] <eventType>...
+  streamd count <event-type>... (--from-version <n> | --from-time <t>) [--sum <path>] [--group-by <path>] [options]
   streamd alert --rules <file> --to <url> [options]
   streamd alert --rules <file> --dry-run (--from-version <n> | --from-time <t>) [options]
   streamd store --db <file> [options] <eventType>...
@@ -976,6 +1005,8 @@ forward POSTs each batch of matching events to a webhook as a JSON array, or
 adds it to a Redis stream, publishes it to a NATS JetStream subject or produces
 it to a Kafka topic, saving
 its position to a cursor file once the destination acknowledges it.
+count reads a closed range and prints how many events it holds, with --sum a
+field's total, and with --group-by one line per value of a field.
 alert follows the rules in a JSON file, each a descriptor or a transfers, swaps
 or sales record source, a filter, window and
 count, sum or anomaly threshold, and POSTs a signed alert to a webhook the first
@@ -1144,6 +1175,8 @@ Options:
                          balances, proposals, stake-pools, multisig: after n changes;
                          record, query, inspect: stop after n;
                          compare, conformance: page size; monitor: rounds
+  --sum <path>           count: also total this integer field of the event's data
+  --group-by <path>      count: one line per value of this field, largest first
   --rules <file>         alert: the rules file (required)
   --dry-run              alert: print the alerts of a past range up to --to-version (default
                          head) instead of sending any
@@ -1753,24 +1786,46 @@ function webhookFlags(values: DeliveryFlags) {
   return options;
 }
 
+/** A required start and an end that defaults to the head. */
+function closedRange(what: string, values: { "from-time"?: string; "from-version"?: string; "to-version"?: string }) {
+  const fromVersion = version(values["from-version"]);
+  const fromTime = startTime(values);
+  if (fromVersion === undefined && fromTime === undefined) throw new UsageError(`${what} needs --from-version or --from-time`);
+  const toVersion = values["to-version"] === "head" ? ("head" as const) : (version(values["to-version"], "to-version") ?? ("head" as const));
+  if (toVersion !== "head" && fromVersion !== undefined && toVersion < fromVersion) {
+    throw new UsageError("--to-version must not be below --from-version");
+  }
+  return { toVersion, ...(fromVersion !== undefined && { fromVersion }), ...(fromTime !== undefined && { fromTime }) };
+}
+
+function parseCount(args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() => parseArgs({ args, options: COUNT_OPTIONS, allowPositionals: true, strict: true }));
+  if (values.help) return { command: "help" };
+  const sui = chain(values.chain);
+  const options: CountOptions = {
+    descriptor: descriptor("count", values, positionals, sui),
+    ...endpoint(values, sui),
+    ...closedRange("count", values),
+  };
+  for (const [flag, key] of [["sum", "sum"], ["group-by", "groupBy"]] as const) {
+    const path = values[flag];
+    if (path === undefined) continue;
+    if (path.split(".").includes("")) throw new UsageError(`--${flag} must be a dotted path into the event's data: ${JSON.stringify(path)}`);
+    options[key] = path;
+  }
+  withKey(options, values["api-key"]);
+  return { command: "count", options: withFilter(options, values) };
+}
+
 type AlertFlags = ReturnType<typeof parseArgs<{ options: typeof ALERT_OPTIONS }>>["values"];
 
 function parseBacktest(values: AlertFlags, rules: string, sui: boolean): ParsedCommand {
   const flag = ([...Object.keys(DELIVERY_OPTIONS), "poll-interval"] as (keyof AlertFlags)[]).find((f) => values[f] !== undefined);
   if (flag !== undefined) throw new UsageError(`--${flag} cannot be combined with --dry-run, which sends and saves nothing`);
-  const fromVersion = version(values["from-version"]);
-  const fromTime = startTime(values);
-  if (fromVersion === undefined && fromTime === undefined) throw new UsageError("--dry-run needs --from-version or --from-time");
-  const toVersion = values["to-version"] === "head" ? "head" : (version(values["to-version"], "to-version") ?? "head");
-  if (toVersion !== "head" && fromVersion !== undefined && toVersion < fromVersion) {
-    throw new UsageError("--to-version must not be below --from-version");
-  }
   const options: BacktestOptions = {
     ...endpoint(values, sui),
     rules,
-    toVersion,
-    ...(fromVersion !== undefined && { fromVersion }),
-    ...(fromTime !== undefined && { fromTime }),
+    ...closedRange("--dry-run", values),
   };
   withKey(options, values["api-key"]);
   return { command: "backtest", options };
@@ -2721,6 +2776,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (command === "tail") return parseTail(rest);
   if (command === "forward") return parseForward(rest);
   if (command === "alert") return parseAlert(rest);
+  if (command === "count") return parseCount(rest);
   if (command === "store") return parseStore(rest);
   if (command === "check") return parseCheck(rest);
   if (command === "record") return parseRecord(rest);

@@ -2560,3 +2560,26 @@ describe("parseCommand --by-transaction", () => {
     expect(read("tail", "--by-transaction", "--cursor-file", "c", TYPE).byTransaction).toHaveLength(1);
   });
 });
+
+describe("parseCommand count", () => {
+  const range = ["--from-version", "5"];
+  const read = (...argv: string[]) => parseCommand(["count", ...argv]);
+
+  it("reads a range to the head, with a sum and a group", () => {
+    const base = { network: "mainnet", descriptor: { kind: "module", eventType: [TYPE] }, fromVersion: 5n, toVersion: "head" };
+    expect(read(...range, TYPE)).toEqual({ command: "count", options: base } as never);
+    expect(read(...range, "--to-version", "9", "--sum", "a.b", "--group-by", "store", "--where", "a>1", TYPE)).toMatchObject({
+      options: { toVersion: 9n, sum: "a.b", groupBy: "store", filter: { where: [{}] } },
+    });
+    expect(read("--chain", "sui", ...range, "0x2::a::B")).toMatchObject({ options: { chain: "sui" } });
+  });
+
+  it("refuses a missing start, a backwards range, an empty path and flags it does not take", () => {
+    expect(() => read(TYPE)).toThrow(/count needs --from-version or --from-time/);
+    expect(() => read(...range, "--to-version", "4", TYPE)).toThrow(/must not be below/);
+    expect(() => read(...range, "--sum", "", TYPE)).toThrow(/--sum must be a dotted path/);
+    expect(() => read(...range, "--group-by", "a..b", TYPE)).toThrow(/--group-by must be a dotted path/);
+    expect(() => read(...range)).toThrow(/count needs at least one event type/);
+    expect(() => read(...range, "--limit", "1", TYPE)).toThrow(/--limit/);
+  });
+});
