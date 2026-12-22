@@ -6498,6 +6498,24 @@ CORS preflight `--allow-origin` governs. With no token, the gateway answers only
 `Host` is loopback, which refuses a page that rebinds its own name to 127.0.0.1. Block lookups, `fromTime`, transaction lookups, simulations and views are not served.
 `where` and `decode` run in the client as usual.
 
+**From a file.** `--from-file <file>` answers from saved [`streamd tail`](#command-line) output
+instead of a node, for demos, offline work and testing a client:
+
+```sh
+streamd tail --limit 20 0x1::transaction_fee::FeeStatement > fees.jsonl
+bun x streamd serve --from-file fees.jsonl
+```
+
+- A topic starts at the beginning of the file, so the first stream on a descriptor gets every
+  matching event at once. A stream that joins a running topic gets only what comes after it,
+  which for a file is nothing: resume from an id, or read by version through `GatewayAdapter`.
+- The file is read once, at the start. One that cannot be read, or a line that is not an event,
+  exits 1 naming the line.
+- Follow `module` descriptors. Saved events do not say which account or handle they came from,
+  so an `account` or `handle` descriptor matches events of any, and `object` is refused.
+- The node flags are refused, and so is `--webhooks`, whose saved cursors would be positions in
+  the file.
+
 `GET /v1/status` lists each topic (descriptor, clients, last id, events held), the open
 stream count and the number of registered webhooks.
 
