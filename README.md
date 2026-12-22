@@ -6754,6 +6754,7 @@ the commands that read events (`--network`, `--node-url`, `--api-key`, `--archiv
 | `--allow-origin <origin>` | none | browser origins sent CORS headers and allowed to open WebSockets, repeatable, or `*` |
 | `--max-topics <n>` | 32 | descriptors followed at once; a new one past it answers 503 |
 | `--max-connections <n>` | 1000 | open SSE and WebSocket streams; past it, 503 |
+| `--db <file>` | none | keeps each topic's events in SQLite, so clients resume across a restart |
 | `--webhooks <file>` | none | enables the webhook API, keeping webhooks and their cursors in the file |
 | `--webhook-allow-private` | off | lets webhook targets be non-public addresses |
 
@@ -6792,11 +6793,27 @@ events. A stream opens with the id it starts after (an SSE `id:` with no data, o
 newest event, or, given `Last-Event-ID` (which `EventSource`
 sends by itself on reconnect) or `?lastEventId=` (for WebSockets), right after that id, with no
 gap and no repeat. Each topic keeps its last 1000 events, and lingers 60 seconds after its last
-client leaves. A resume point the topic no longer holds, or one from before the gateway
-restarted, answers 410: start the stream again, and read what was missed by version with a
+client leaves. A resume point the topic no longer holds, or, without `--db`, one from before the
+gateway restarted, answers 410: start the stream again, and read what was missed by version with a
 query.
 
-**Slow clients.** A stream more than 1 MiB behind is dropped (WebSocket code 1013), its queue
+**Across a restart.** With `--db <file>`, each topic's last 100,000 events and its position are kept in
+a SQLite file. A gateway restarted on it carries on from that position with the same ids, so a client
+that reconnects gets what arrived in between, with no gap and no repeat.
+
+- **An hour's limit.** A topic last saved more than an hour ago starts again at the head, and its ids
+  answer 410: catching up would walk everything since. Its rows are deleted a few at a time. The file
+  keeps its size, and SQLite reuses the space.
+- **A new client** can get older events. A topic nobody has followed for up to an hour is reopened where
+  it stopped, so its first client also gets what arrived since, as does one joining during that catch-up.
+- **One gateway per file,** and one source: topics saved for another network or set of node URLs are
+  not reopened.
+- **A write that fails** ends the topic, telling its clients (a `GatewayAdapter` read answers 503 until
+  the topic works again), since an id that was not saved could name
+  another event later.
+
+**Slow clients.** A stream resuming from an older id is sent its events as fast as its client reads
+them. A live stream more than 1 MiB behind is dropped (WebSocket code 1013), its queue
 discarded, rather than buffered without bound. Its client reconnects and resumes from its last id while the topic still
 holds it.
 
