@@ -6322,6 +6322,31 @@ The range is required and at most 100,000 versions; `--max-pages` (default 10) c
 `--limit` sets the page size. It exits 0 when the nodes agree, 1 when they disagree, a node fails
 or no window was compared, and 2 for bad usage.
 
+### Check a node or a gateway
+
+`streamd conformance` runs [`checkAdapter`](#data-sources-and-their-limits) against one source and
+prints how it does on each rule an event source must keep, such as order, cursors that advance
+and lookups that agree with the walk:
+
+```sh
+streamd conformance --node-url http://my-node:8080/v1 0x1::transaction_fee::FeeStatement
+streamd conformance --gateway http://127.0.0.1:8787 0x1::transaction_fee::FeeStatement
+```
+
+Each rule is a JSON line, `{"kind":"rule","rule","status","message"?}`, with `status` `pass`,
+`fail` or `skip` and the reason for the last two. A last line, `"kind":"summary"`, gives `ok`, the
+counts and the pages fetched. It exits 0 when no rule failed, 1 when one did or the source could
+not be read, and 2 for bad usage.
+
+- It takes any descriptor `tail` takes, on Aptos or `--chain sui`. Pick one with recent events: a
+  walk that finds none passes, with the rules that need an event skipped.
+- `--from-version` sets where the walk starts, `--limit` its page size (default 25) and
+  `--max-pages` its length (default 3), so it makes at most `--max-pages` plus 10 calls.
+- With `--gateway`, the token comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and the node flags
+  are refused. The rules for blocks, transactions and views are skipped, since a gateway serves
+  none of them.
+- The view rule is always skipped, since no view function exists on every chain.
+
 ### Monitor several nodes
 
 `streamd monitor` reads every node once per round and prints, for each, how far its head is

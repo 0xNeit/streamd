@@ -14,6 +14,7 @@ import type {
   CheckOptions,
   CodegenOptions,
   CompareOptions,
+  ConformanceOptions,
   CoverageOptions,
   Endpoint,
   ExplainCommandOptions,
@@ -52,6 +53,7 @@ import type { PageCache } from "./cache.js";
 import { aptosCodegenLoader, aptosConfig, chainFor, resourceReader } from "./chain.js";
 import { runCheck } from "./check.js";
 import { runCompare } from "./compare.js";
+import { runConformance } from "./conformance.js";
 import { runCoverage } from "./coverage.js";
 import { checkGenerated } from "./codegen-check.js";
 import { runCodegenWatch } from "./codegen-watch.js";
@@ -59,6 +61,7 @@ import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
 import { generateEventTypes } from "@streamd/codegen";
 import { MemoryAdapter, StreamdClient } from "@streamd/core";
+import { GatewayAdapter } from "@streamd/gateway";
 import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
 import { startLocalnet } from "@streamd/testing";
@@ -597,6 +600,18 @@ async function compare(options: CompareOptions): Promise<number> {
   });
 }
 
+async function conformance(options: ConformanceOptions): Promise<number> {
+  const adapter =
+    options.gateway === undefined
+      ? (await chainFor(options)).adapter()
+      : new GatewayAdapter({ url: options.gateway, ...(options.token !== undefined && { token: options.token }) });
+  return runConformance(options, {
+    adapter,
+    write: (line) => process.stdout.write(line),
+    error: (text) => process.stderr.write(`${text}\n`),
+  });
+}
+
 async function monitor(options: MonitorOptions): Promise<number> {
   const controller = new AbortController();
   process.once("SIGINT", () => controller.abort());
@@ -721,6 +736,7 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   if (parsed.command === "codegen") return codegen(parsed.options);
   if (parsed.command === "coverage") return coverage(parsed.options);
   if (parsed.command === "compare") return compare(parsed.options);
+  if (parsed.command === "conformance") return conformance(parsed.options);
   if (parsed.command === "monitor") return monitor(parsed.options);
   if (parsed.command === "serve") return serve(parsed.options);
   if (parsed.command === "store") return store(parsed.options, runStore);
