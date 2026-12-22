@@ -4779,7 +4779,20 @@ ended stay listed as `ended`, with their final snapshot, so a walk that gave up 
 you choose (`{ fullnode: a, archive: b }`), it adds requests, errors, rate-limited calls and
 p50, p95 and max latency per method.
 
-- **Props.** `client` (else the provider's), `metrics`, `interval` (how often it re-reads, in
+- **Requests.** Wrap the adapter with `requestLog(adapter, { limit? })`, give the client its
+  `adapter` and the panel the log, and a second view lists the last `limit` (default 100)
+  `fetchEvents` calls, newest first: how long ago, the descriptor, how many events came back,
+  whether the cursor moved, `hasMore`, `final`, the latency and any error. The log keeps no event
+  or cursor value, and `log.entries()` reads it from code. Wrapped outermost it sees what the
+  client asked for; inside a `CachingAdapter`, only what reached the source.
+
+  ```tsx
+  const requests = requestLog(new FullnodeScanAdapter(aptos));
+  const streamd = new AptosClient({ aptos, adapter: requests.adapter });
+
+  <StreamdDevtools client={streamd} requests={requests} />
+  ```
+- **Props.** `client` (else the provider's), `metrics`, `requests`, `interval` (how often it re-reads, in
   ms, default 1000; anything but a positive number throws) and `defaultOpen` (default `false`).
 - **Read-only.** It offers no pause, resume, stop or cursor control.
 - **Secrets.** It shows no node URL or adapter setting: sources are named by your labels, and
