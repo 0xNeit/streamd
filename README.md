@@ -57,8 +57,8 @@ TypeScript types:
 - `@streamd/sui` (`packages/sui`) - `SuiClient` and `SuiAdapter`, the same client over Sui events,
   Sui network presets, and `resolveName`, `primaryName` and `ownedBy` over SuiNS and object owners, with
   a `./framework` catalog of `0x2` and `0x3` events. `@mysten/sui` is a peer dependency. See [Sui](#sui).
-- `@streamd/testing` (`packages/testing`) - start or attach to an Aptos localnet, publish Move
-  packages to it and assert their events. Needs the `aptos` CLI. See
+- `@streamd/testing` (`packages/testing`) - start or attach to an Aptos localnet, or start a
+  Sui one, publish Move packages to it and assert their events. Needs the `aptos` or `sui` CLI. See
   [Test against a localnet](#test-against-a-localnet).
 - `@streamd/store-indexeddb` (`packages/store-indexeddb`) - `IndexedDbEventStore`, which keeps
   followed events in the browser ([Store events in the browser](#store-events-in-the-browser)), and
@@ -76,7 +76,8 @@ TypeScript types:
   live and copy its generated types and a snippet. Not published. See [Playground](#playground).
 - `@streamd/react` (`packages/react`) - `useEvents`, `useLogs`, `useEventPages`, `useTransactionEvents`, `useSubmitTransaction`, `useTransfers`, `useReduction`, `useActivity`, `useSwaps`, `useSales`, `usePositions`, `useProposals`, `useStakePools`, `useMultisig` and `useExplain` hooks. `react` (>= 18) and
   `@aptos-labs/ts-sdk` are peer dependencies; `useTransactionEvents`, `useSubmitTransaction` and
-  `useTransfers` take an `AptosClient`, and the record and position hooks need one. See [React hooks](#react-hooks).
+  `useTransfers` take an `AptosClient`, `useActivity` takes that or a `SuiClient`, and the other record
+  and position hooks need an `AptosClient`. See [React hooks](#react-hooks).
 
 ## Usage
 
@@ -900,7 +901,7 @@ await localnet.client.expectEvents(hash).toEmit({ kind: "module", eventType: `${
 #### A Sui network
 
 `startSuiLocalnet()` from `@streamd/testing/sui` does the same with the installed `sui` CLI and gives
-you a `SuiClient`. It needs `@mysten/sui`, which Aptos users do not:
+you a `SuiClient`. It needs `@streamd/sui` and `@mysten/sui`, which Aptos users do not:
 
 ```ts
 import { Transaction } from "@mysten/sui/transactions";
@@ -4451,7 +4452,11 @@ const recent = await offline.getEvents(descriptor, { fromVersion: "earliest", or
   instead of looking empty. The browser may also evict everything unless the app calls
   `navigator.storage.persist()`.
 - **Forgetting.** `store.clear()` deletes events, cursors and the pruned edge, for example on sign-out.
+  A `storeEvents` subscription still running, in any tab, then fails on its next batch and ends, so
+  start it again.
   Each `namespace` is its own database, `streamd-events-<namespace>`: use one per network.
+- **Sui types** are stored as the node names them, so read them back in long form
+  (`0x0000...0002::kiosk::ItemListed`).
 
 ## Store events in Postgres
 
@@ -6499,7 +6504,7 @@ streamd explain --json 0x5d16bc7f... | jq '.balanceChanges'
 decimal string. It takes `--timeout`, `--network`, `--node-url` (repeatable), `--archive`,
 `--api-key` and `--stats` as `tx` does. A failed transaction is still printed, with its gas and no
 transfers, and then exits 1 with its VM status on stderr; otherwise the exit codes are `tx`'s.
-Aptos only: `--chain sui` exits 2, since Sui has no explainer yet.
+Aptos only: `--chain sui` exits 2, since the command has no Sui output yet; `SuiClient.explain` does the same from code.
 
 ### Check event types
 
@@ -6606,11 +6611,11 @@ STREAMD_GATEWAY_TOKEN="$TOKEN" streamd tail --gateway http://127.0.0.1:8787 0x1:
 ```
 
 - **Sharing.** A `tail` or `watch` with no start follows the gateway's live topic, which every client
-  of the same descriptor shares. If the gateway restarts, or its requests fail for about a
+  of the same descriptor shares. If a gateway without `--db` restarts, or its requests fail for about a
   minute, that position is gone, and the command exits
   `1` once its retries run out, about five minutes. A gateway follows 32 topics unless `serve` is given
   `--max-topics`, and a `watch` takes one per address.
-- **Saved positions.** `forward`, `store`, and `tail` or `watch` with `--cursor-file` read through the
+- **Saved positions.** `forward`, `store`, `tail --by-transaction`, and `tail` or `watch` with `--cursor-file` read through the
   gateway's node instead of a topic, so they resume after a restart. So does a `tail` or
   `watch` that polls less often than every 10 seconds. A cursor saved
   through a gateway does not work against a node, or the reverse, so give each its own file.
@@ -6854,11 +6859,12 @@ streamd.on(descriptor, (event) => console.log(event));                    // the
 const recent = await streamd.getEvents(descriptor, { fromVersion: -1000n }); // the gateway's node
 ```
 
-Follow several descriptors as whole transactions (`onTransaction` with a list) against a node, not a
-gateway, which reads each descriptor apart and could split one.
+For whole transactions, give `onTransaction` one descriptor and the adapter `durable: true`: a topic's
+page can end inside a transaction. Follow a list of descriptors against a node instead, since a
+gateway reads each one apart and could split a transaction.
 
 Pass `durable: true` when you save the cursor and resume later. A walk with no start then reads the
-gateway's node, starting where the node would, since a topic's cursor is lost when the gateway restarts.
+gateway's node, starting where the node would, since a topic's cursor is lost when a gateway without `--db` restarts.
 
 A walk with no start follows the gateway's topic from its newest event, as its streams do,
 whatever the source would do with no start. A walk with a start, an end, an offset or
