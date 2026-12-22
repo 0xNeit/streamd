@@ -4787,6 +4787,40 @@ const streamd = new AptosClient({ aptos, maxRequestsPerSecond: 2 });
 
 The argument is a per-request timeout in ms. It does not retry; the poller's backoff does.
 
+## React Native
+
+`@streamd/core`, `@streamd/aptos` and `@streamd/react` run unmodified on React Native with
+Hermes, with no polyfill, Metro config or `clientConfig`. Install them beside the Aptos SDK and
+use [the hooks](#react-hooks) as in a browser:
+
+```tsx
+const client = new AptosClient({
+  aptos: new Aptos(new AptosConfig({ network: Network.MAINNET, client: sendOnce(30_000) })),
+});
+```
+
+`sendOnce` keeps a rate limit's status, as [in the browser](#fullnode-errors-in-the-browser).
+[`examples/expo`](examples/expo) is a runnable app over the packages built from this repository.
+
+- **What to follow.** Prefer `handle` and `account` descriptors, which have endpoints of their
+  own. A `module` descriptor downloads every transaction, about 2 MB per hundred on mainnet, and
+  in the example app it fell steadily behind the head. Give a `handle` a start, such as
+  `fromVersion: -100n`: without one it is read from its first event, which public nodes have
+  pruned.
+- **Background.** iOS suspends a backgrounded app, so polling stops. On return the subscription
+  continues from its cursor and reads the events it missed: after 30 seconds away the example
+  caught up in about five. `useEvents` keeps only the newest `maxEvents`, so use `client.on` to
+  handle every event. An app the system has ended starts again as a new one; save a cursor if
+  that matters.
+- **Missing in Hermes.** `crypto.subtle`, so `verifyWebhook` throws (verify webhooks on a
+  server), and `Symbol.dispose`, so call `unsubscribe()` and `destroy()` rather than `using`.
+- **API keys.** A key in an app's bundle can be read by anyone who has the app. Do not embed one.
+- **Metro warnings** about the `exports` of `@aptos-labs/aptos-client` and `@noble/hashes` come
+  from the SDK's dependencies and are harmless.
+- **Tested** on Expo 58, React Native 0.88 and an iOS 18 simulator. Nothing used is specific to
+  Expo, but a bare React Native app, Android and physical devices are untested, and so is
+  `@streamd/sui`.
+
 ## Playground
 
 `apps/playground` is a small web page over the same packages. Enter a Move event type and press
