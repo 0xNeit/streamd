@@ -48,6 +48,12 @@ const post = async (url: string, body: string, secret = SECRET) =>
   fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-streamd-signature": await signWebhook(body, secret) }, body });
 
 describe("toNodeHandler", () => {
+  const drain = async (req: IncomingMessage) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks);
+  };
+
   it("delivers events, dropping a repeat, with the request's path and headers", async () => {
     const s = await listen();
     expect((await post(s.url, BODY)).status).toBe(204);
@@ -91,6 +97,50 @@ describe("toNodeHandler", () => {
     expect(s.bytesRead()).toBeLessThan(200_000);
   });
 
+  it("lets a client that is still sending read the refusal", async () => {
+    const s = await listen(1000);
+    const body = "x".repeat(3_000_000);
+    const statuses: number[] = [];
+    for (let i = 0; i < 10; i++) statuses.push((await fetch(s.url, { method: "POST", headers: { "content-type": i % 2 ? "text/plain" : "application/json" }, body })).status);
+    expect(statuses).toEqual([413, 415, 413, 415, 413, 415, 413, 415, 413, 415]);
+  });
+
+  it("answers an empty body drained before it, and returns once the client has gone", async () => {
+    const s = await listen(undefined, async (req) => void (await drain(req)));
+    const raw = (tail: string) => {
+      const socket = connect(s.port, "127.0.0.1");
+      socket.on("error", () => {});
+      socket.write(`POST /hook HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\n${tail}`);
+      return socket;
+    };
+    let answer = "";
+    const socket = raw("transfer-encoding: chunked\r\n\r\n0\r\n\r\n");
+    socket.on("data", (d) => void (answer += d.toString()));
+    await new Promise<void>((resolve) => socket.on("close", () => resolve()));
+    expect(answer).toStartWith("HTTP/1.1 500");
+    server!.close();
+    const gone = await listen(undefined, () => Bun.sleep(100));
+    const leaving = connect(gone.port, "127.0.0.1");
+    leaving.on("error", () => {});
+    leaving.write("POST /hook HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 500\r\n\r\n[");
+    await Bun.sleep(30);
+    leaving.destroy();
+    const deadline = Date.now() + 3000;
+    while (gone.settled() === 0 && Date.now() < deadline) await Bun.sleep(5);
+    expect([gone.settled(), gone.seen, gone.rejections]).toEqual([1, [], []]);
+  });
+
+  it("keeps the request's origin its own, whatever host the target names", async () => {
+    const s = await listen();
+    const headers = `host: evil.test\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(BODY)}\r\nx-streamd-signature: ${await signWebhook(BODY, SECRET)}`;
+    const socket = connect(s.port, "127.0.0.1");
+    socket.on("error", () => {});
+    socket.resume();
+    socket.write(`POST //evil.test/x?b=2 HTTP/1.1\r\n${headers}\r\n\r\n${BODY}`);
+    await new Promise<void>((resolve) => socket.on("close", () => resolve()));
+    expect(s.requests.map((r) => r.url)).toEqual(["http://localhost/x?b=2"]);
+  });
+
   it("survives a client that disconnects mid-body, handling nothing", async () => {
     const s = await listen();
     const socket = connect(s.port, "127.0.0.1");
@@ -103,12 +153,6 @@ describe("toNodeHandler", () => {
     expect([s.settled(), s.seen, s.rejections]).toEqual([1, [], []]);
     expect((await post(s.url, BODY)).status).toBe(204);
   });
-
-  const drain = async (req: IncomingMessage) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
-    return Buffer.concat(chunks);
-  };
 
   it("uses a body express.raw() kept, and refuses one a parser consumed", async () => {
     const kept = await listen(undefined, async (req) => void Object.assign(req, { body: await drain(req) }));
