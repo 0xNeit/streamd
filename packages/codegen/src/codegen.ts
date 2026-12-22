@@ -3,6 +3,8 @@ import type { EventColumnType } from "@streamd/core";
 import type { FieldAbi, ModuleAbi, MoveType, StructAbi, ViewAbi } from "./abi.js";
 import { arbitraryWriter, BYTE_LENGTH } from "./arbitraries.js";
 import type { ArbitraryContext } from "./arbitraries.js";
+import { ADDRESS_SCHEMA } from "./schema.js";
+import type { JsonSchema, SchemaContext } from "./schema.js";
 
 /** One module, or every module at `address` when `module` is unset. */
 export interface ModuleRef {
@@ -79,6 +81,8 @@ export interface Builtin {
   check: (value: string, ctx: CheckContext) => string;
   /** An expression for a random value, with `rng` in scope. */
   arbitrary: (ctx: ArbitraryContext) => string;
+  /** A JSON Schema of its value. */
+  schema: (ctx: SchemaContext) => JsonSchema;
   /** Where its value is stored in an event table; a JSON column when unset. */
   column?: (ctx: ColumnContext) => ColumnMapping;
   /** Its type arguments never appear in its JSON, so their structs are not generated. */
@@ -92,6 +96,8 @@ export interface Dialect {
   variantKey: string;
   /** Source of `streamdIsBytes`, the check of a `vector<u8>`. */
   bytes: string;
+  /** A JSON Schema of a `vector<u8>`. */
+  bytesSchema: JsonSchema;
   /** Sources of `streamdAddress` and `streamdBytes`, random values of `address` and `vector<u8>`. */
   arbitraryAddress: string;
   arbitraryBytes: string;
@@ -99,7 +105,7 @@ export interface Dialect {
   note: string;
 }
 
-interface Entry {
+export interface Entry {
   key: string;
   module: ModuleAbi;
   struct: StructAbi;
@@ -121,9 +127,9 @@ const FRAMEWORK = normalizeAddress("0x1")!;
 const NARROW = new Set(["u8", "u16", "u32", "i8", "i16", "i32"]);
 const DECODABLE = new Set(["u64", "u128", "u256"]);
 
-const long = (address: string) => normalizeAddress(address) ?? address;
-const moduleKey = (address: string, module: string) => `${long(address)}::${module}`;
-const qualified = (e: Entry) => `${e.module.address}::${e.module.name}::${e.struct.name}`;
+export const long = (address: string) => normalizeAddress(address) ?? address;
+export const moduleKey = (address: string, module: string) => `${long(address)}::${module}`;
+export const qualified = (e: Entry) => `${e.module.address}::${e.module.name}::${e.struct.name}`;
 
 const BUILTINS: Record<string, "String" | "Option" | "Object"> = {
   "string::String": "String",
@@ -140,6 +146,7 @@ const APTOS_BUILTINS: Record<"String" | "Option" | "Object", Builtin> = {
     type: () => "string",
     check: (v) => `typeof ${v} === "string"`,
     arbitrary: (c) => c.use("string"),
+    schema: () => ({ type: "string" }),
     column: () => ({ type: "text", path: [], nullable: false }),
   },
   Object: {
@@ -149,6 +156,7 @@ const APTOS_BUILTINS: Record<"String" | "Option" | "Object", Builtin> = {
     check: (v, c) => `${c.use("record", v)} && ${c.use("address", `${v}["inner"]`)}`,
     // Parenthesised, since a lambda's `=> { inner: ... }` would be a block, returning undefined.
     arbitrary: (c) => `({ inner: ${c.use("address")} })`,
+    schema: () => ({ type: "object", properties: { inner: ADDRESS_SCHEMA }, required: ["inner"] }),
   },
   Option: {
     type: ([inner]) => `{ vec: [] | [${inner}] }`,
@@ -159,6 +167,11 @@ const APTOS_BUILTINS: Record<"String" | "Option" | "Object", Builtin> = {
       return `${c.use("record", v)} && Array.isArray(${vec}) && ${vec}.length <= 1${items}`;
     },
     arbitrary: (c) => c.use("option", `rng, (rng) => ${c.inner(c.args[0]!)}`),
+    schema: (c) => ({
+      type: "object",
+      properties: { vec: { type: "array", items: c.inner(c.args[0]!), maxItems: 1 } },
+      required: ["vec"],
+    }),
     column: (c) => {
       const inner = c.inner(c.args[0]!);
       return { type: inner.type, path: ["vec", 0, ...inner.path], nullable: true };
@@ -166,13 +179,14 @@ const APTOS_BUILTINS: Record<"String" | "Option" | "Object", Builtin> = {
   },
 };
 
-const APTOS: Dialect = {
+export const APTOS: Dialect = {
   builtin: (t) => {
     const kind = builtin(t);
     return kind === undefined ? undefined : APTOS_BUILTINS[kind];
   },
   variantKey: "__variant__",
   bytes: "const streamdIsBytes = (v: unknown) => typeof v === \"string\" && /^0x(?:[0-9a-fA-F]{2})*$/.test(v);",
+  bytesSchema: { type: "string", pattern: "^0x(?:[0-9a-fA-F]{2})*$" },
   // The fullnode drops an address's leading zeros: 0x1, and 63 digits one time in sixteen.
   arbitraryAddress:
     "const streamdAddress = (rng: StreamdRng) => `0x${(rng() % 4 === 0 ? BigInt(rng() % 16) : streamdBits(rng, 256)).toString(16)}`;",
@@ -193,7 +207,7 @@ const fieldsOf = (s: StructAbi): FieldAbi[] =>
   s.isEnum ? s.variants.flatMap((v) => v.fields) : s.fields;
 
 /** Every struct to generate: the targets' events, then what they reference. */
-async function collect(
+export async function collect(
   targets: ModuleRef[],
   load: LoadModule,
   { list, handles: withHandles = true, dialect = APTOS }: GenerateOptions,
@@ -376,7 +390,7 @@ const count = (names: string[]) => {
  * keeps qualified names apart from Move's own CamelCase names, and the result
  * depends only on the set of structs, not on the order of the targets.
  */
-function assignNames(entries: Entry[]): Map<string, string> {
+export function assignNames(entries: Entry[]): Map<string, string> {
   const plain = count(entries.map((e) => e.struct.name));
   const local = entries.map((e) => {
     const name = e.struct.name;

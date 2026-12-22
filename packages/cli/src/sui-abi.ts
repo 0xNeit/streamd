@@ -1,4 +1,4 @@
-import { BYTE_LENGTH } from "@streamd/codegen";
+import { ADDRESS_SCHEMA, BYTE_LENGTH } from "@streamd/codegen";
 import type { Builtin, Dialect, FieldAbi, LoadModule, ModuleAbi, ModuleRef, MoveType, Primitive, StructAbi } from "@streamd/codegen";
 import { normalizeAddress, StreamdError } from "@streamd/core";
 
@@ -273,6 +273,7 @@ const STRING: Builtin = {
   type: () => "string",
   check: (v) => `typeof ${v} === "string"`,
   arbitrary: (c) => c.use("string"),
+  schema: () => ({ type: "string" }),
   column: () => ({ type: "text", path: [], nullable: false }),
 };
 const ASCII: Builtin = { ...STRING, arbitrary: (c) => c.use("ascii") };
@@ -280,6 +281,7 @@ const ID: Builtin = {
   type: () => "string",
   check: (v, c) => c.use("address", v),
   arbitrary: (c) => c.use("address"),
+  schema: () => ADDRESS_SCHEMA,
   column: () => ({ type: "address", path: [], nullable: false }),
 };
 
@@ -295,12 +297,14 @@ const SUI_BUILTINS: Record<string, Builtin> = {
     type: () => "string",
     check: (v, c) => c.use("uint", v),
     arbitrary: (c) => `String(${c.use("int", "rng, 64, false")})`,
+    schema: (c) => c.inner({ kind: "primitive", name: "u64" }),
     column: () => ({ type: "u64", path: [], nullable: false }),
   },
   [`${long("0x1")}::option::Option`]: {
     type: ([inner]) => `${inner} | null`,
     check: (v, c) => `(${v} === null || ${c.inner(c.args[0]!, v)})`,
     arbitrary: (c) => `(rng() % 2 === 0 ? null : ${c.inner(c.args[0]!)})`,
+    schema: (c) => ({ anyOf: [{ type: "null" }, c.inner(c.args[0]!)] }),
     column: (c) => ({ ...c.inner(c.args[0]!), nullable: true }),
   },
 };
@@ -309,6 +313,7 @@ const SUI_BUILTINS: Record<string, Builtin> = {
 export const SUI_DIALECT: Dialect = {
   builtin: (t) => SUI_BUILTINS[`${long(t.address)}::${t.module}::${t.name}`],
   variantKey: "@variant",
+  bytesSchema: { type: "string", pattern: "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$" },
   bytes:
     "const streamdIsBytes = (v: unknown) => typeof v === \"string\" && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(v);",
   arbitraryAddress:

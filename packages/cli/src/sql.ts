@@ -139,3 +139,19 @@ export function renderTables(tables: EventTable[], sql: SqlDialect): string {
 export function sqlTables(sql: SqlDialect): TableWriter {
   return { import: TABLES_IMPORT, render: (events, d) => renderTables(eventTables(events, d), sql) };
 }
+
+/**
+ * The tables `codegen --sql` would write for what `generate` reads, taken from
+ * the generator itself so the two never disagree on a name or a column.
+ */
+export async function eventTablesOf(generate: (tables: TableWriter) => Promise<string>): Promise<EventTable[]> {
+  let tables: EventTable[] = [];
+  await generate({
+    import: "",
+    render: (events, d) => {
+      tables = eventTables(events, d);
+      return "";
+    },
+  });
+  return tables;
+}

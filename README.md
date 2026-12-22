@@ -57,10 +57,12 @@ TypeScript types:
 - `@streamd/sui` (`packages/sui`) - `SuiClient` and `SuiAdapter`, the same client over Sui events,
   Sui network presets, and `resolveName`, `primaryName` and `ownedBy` over SuiNS and object owners, with
   a `./framework` catalog of `0x2` and `0x3` events. `@mysten/sui` is a peer dependency. See [Sui](#sui).
-- `@streamd/testing` (`packages/testing`) - start or attach to an Aptos localnet, publish Move
-  packages to it and assert their events. Needs the `aptos` CLI. See
+- `@streamd/testing` (`packages/testing`) - start or attach to an Aptos localnet, or start a
+  Sui one, publish Move packages to it and assert their events. Needs the `aptos` or `sui` CLI. See
   [Test against a localnet](#test-against-a-localnet).
-- `@streamd/store-indexeddb` (`packages/store-indexeddb`) - `IndexedDbPageStore`, which keeps
+- `@streamd/store-indexeddb` (`packages/store-indexeddb`) - `IndexedDbEventStore`, which keeps
+  followed events in the browser ([Store events in the browser](#store-events-in-the-browser)), and
+  `IndexedDbPageStore`, which keeps
   `CachingAdapter`'s settled pages in the browser's IndexedDB. See
   [History the fullnode has pruned](#history-the-fullnode-has-pruned).
 - `@streamd/receiver` (`packages/receiver`) - receive `streamd forward` webhooks and
@@ -72,9 +74,10 @@ TypeScript types:
   See [Serve a gateway](#serve-a-gateway).
 - `@streamd/playground` (`apps/playground`) - a browser page to check an event type, watch it
   live and copy its generated types and a snippet. Not published. See [Playground](#playground).
-- `@streamd/react` (`packages/react`) - `useEvents`, `useLogs`, `useEventPages`, `useTransactionEvents`, `useSubmitTransaction`, `useTransfers`, `useReduction`, `useActivity`, `useSwaps`, `useSales`, `usePositions` and `useExplain` hooks. `react` (>= 18) and
+- `@streamd/react` (`packages/react`) - `useEvents`, `useLogs`, `useEventPages`, `useTransactionEvents`, `useSubmitTransaction`, `useTransfers`, `useReduction`, `useActivity`, `useSwaps`, `useSales`, `usePositions`, `useProposals`, `useStakePools`, `useMultisig` and `useExplain` hooks. `react` (>= 18) and
   `@aptos-labs/ts-sdk` are peer dependencies; `useTransactionEvents`, `useSubmitTransaction` and
-  `useTransfers` take an `AptosClient`, and the record and position hooks need one. See [React hooks](#react-hooks).
+  `useTransfers` take an `AptosClient`, `useActivity` takes that or a `SuiClient`, and the other record
+  and position hooks need an `AptosClient`. See [React hooks](#react-hooks).
 
 ## Usage
 
@@ -895,6 +898,39 @@ await localnet.client.expectEvents(hash).toEmit({ kind: "module", eventType: `${
 - **Its own test.** `bun run test:localnet` in `packages/testing` starts two localnets side by
   side and asserts a published package's events on each; the normal test run skips it.
 
+#### A Sui network
+
+`startSuiLocalnet()` from `@streamd/testing/sui` does the same with the installed `sui` CLI and gives
+you a `SuiClient`. It needs `@streamd/sui` and `@mysten/sui`, which Aptos users do not:
+
+```ts
+import { Transaction } from "@mysten/sui/transactions";
+import { startSuiLocalnet } from "@streamd/testing/sui";
+
+await using localnet = await startSuiLocalnet();
+const account = await localnet.fundedAccount(); // an Ed25519Keypair holding 1000 SUI
+const { packageId } = await localnet.publish("./move/counter", { account });
+
+const transaction = new Transaction();
+transaction.moveCall({ target: `${packageId}::counter::bump`, arguments: [transaction.pure.u64(42)] });
+const { Transaction: sent } = await account.signAndExecuteTransaction({ transaction, client: localnet.sui });
+await localnet.client.expectEvents(sent!.digest).toEmit({ kind: "module", eventType: `${packageId}::counter::Bumped` });
+```
+
+- **Start.** It runs `sui start --force-regenesis` with a faucet on free ports and resolves once the
+  faucet answers, a few seconds on an M-series Mac. `cli`, `readyTimeout` and `client` work as above,
+  and so do its errors. The CLI binds the node's port on every interface.
+- **CLI version.** `expectEvents`, `eventsOf` and `previewEvents` work on any recent CLI. Following or
+  querying events (`on`, `getEvents`) needs the node's `ListEvents`, which `sui` added in 1.77; an
+  older one fails with `UNIMPLEMENTED`.
+- **Your own setup is untouched.** The CLI runs with `SUI_CONFIG_DIR` in the instance's temporary
+  directory, never `~/.sui`.
+- **Publish.** `publish(packageDir, { account, buildEnv? })` compiles with `sui move build`, publishes
+  from `account`, who receives the `UpgradeCap`, and resolves `{ transactionHash, packageId }`.
+  `buildEnv` is the `Move.toml` environment to build for (default `testnet`). Dependencies must already
+  be on the network, as Sui's own framework is. The CLI writes `build/` and `Move.lock` in the package.
+- **Stop.** `stop()` sends SIGTERM, then removes the directory.
+
 ### Preview a transaction's events before signing
 
 ```ts
@@ -1577,16 +1613,19 @@ parameterize over the event type with `EventDescriptor<T, TEvent>` and `TEvent =
 ### Framework events
 
 `@streamd/aptos/framework` ships a typed descriptor for every `#[event]` struct in the common
-framework modules: `0x1`'s `account`, `aptos_account`, `aptos_governance`, `block`, `code`, `coin`,
-`delegation_pool`, `fungible_asset`, `multisig_account`, `object`, `object_code_deployment`,
-`reconfiguration`, `stake`, `staking_contract`, `transaction_fee`, `vesting` and `voting`,
-`0x3::token`, and `0x4`'s `collection` and `token`. They are generated by
+framework modules: every `0x1` module that declares one (`account`, `account_abstraction`,
+`aptos_account`, `aptos_governance`, `block`, `chunky_dkg`, `code`, `coin`, `confidential_asset`,
+`delegation_pool`, `dkg`, `fungible_asset`, `jwks`, `multisig_account`, `object`,
+`object_code_deployment`, `randomness`, `reconfiguration`, `reconfiguration_with_dkg`, `stake`,
+`staking_contract`, `transaction_fee`, `vesting` and `voting`), `0x3::token`, and `0x4`'s
+`collection` and `token`. They are generated by
 [`streamd codegen`](#generate-event-types), so names and field types follow its rules: a name
 two modules share is qualified as `<Module>_<Struct>` (`StakingContract_Distribute`,
 `Vesting_Distribute`), and generic events take their type arguments. `CreateProposal`, `Vote` and
 `SetBeneficiaryForOperator` remain as aliases of the `delegation_pool` events they named before
-other modules shared those names. `0x1::dispatchable_fungible_asset` declares no `#[event]`
-structs, so it has none here.
+other modules shared those names. `0x1::primary_fungible_store` and
+`0x1::dispatchable_fungible_asset` declare no `#[event]` structs on mainnet (their transfers emit
+`fungible_asset`'s), so they have none here.
 
 ```ts
 import { FeeStatement, FungibleAsset_Deposit, Coin_Deposit } from "@streamd/aptos/framework";
@@ -3476,6 +3515,25 @@ through something else, such as a `CachingAdapter` over a `SuiAdapter`, and ever
   mainnet needs a `batchSize` near the node's 500-transaction page. `withAssetInfo` adds `symbol`
   and `decimals` from the coin's metadata, and `formatAmount` applies them. Object (NFT)
   transfers are not balance changes and are not reported.
+- **Account activity:** `sui.activity(address, callback, options?)` and
+  `sui.getActivity(address, filter?)` deliver one record per transaction that affected an address
+  or SuiNS name, whoever signed it, its `data` a `SuiActivity { direction, transfers,
+  balanceChanges, events, names? }` as [on Aptos](#account-activity):
+
+  ```ts
+  for (const { transactionHash, data } of await sui.getActivity(me, { fromVersion: -5_000n, withAssetInfo: true })) {
+    console.log(transactionHash, data.direction, data.balanceChanges);
+  }
+  ```
+
+  One `ListTransactions` walk, narrowed on the node, reads the events, the call and the balance
+  changes together, so a plain coin transfer, which emits no event, is a record too. `transfers`
+  are the ones `sui.transfers({ account })` reports, and `balanceChanges` their net per coin type,
+  so gas is in neither. The envelope carries the digest, `timestamp`, `sender` and the
+  transaction's one `MoveCall`; `eventIndex` is 0 and `type` `0x2::tx_context::TxContext`. A
+  failed transaction is a record with no transfers. `withAssetInfo` adds `symbol` and `decimals`
+  to `transfers`, and `withNames` adds `names` for the address, the sender and every
+  counterparty. `withValue` is not supported on Sui.
 
   ```ts
   sui.transfers((t) => console.log(t.data.from, "->", t.data.to, formatAmount(t.data.amount, 9)), { account: me, asset: "0x2::sui::SUI" });
@@ -4363,6 +4421,43 @@ lands in `data`.
 `@streamd/receiver`'s `createReceiver`; see
 [Forward events to a webhook](#forward-events-to-a-webhook).
 
+## Store events in the browser
+
+`IndexedDbEventStore` from `@streamd/store-indexeddb` keeps the events an app follows in the browser, so
+a reload resumes where it stopped and past events read back with no network:
+
+```ts
+import { AptosClient } from "@streamd/aptos";
+import { StreamdClient } from "@streamd/core";
+import { IndexedDbEventStore, IndexedDbStoreAdapter, storeEvents } from "@streamd/store-indexeddb";
+
+const descriptor = { kind: "module", eventType: "0x1::fungible_asset::Deposit" } as const;
+const store = new IndexedDbEventStore({ namespace: "aptos-mainnet" });
+
+const sub = await storeEvents(new AptosClient({ aptos }), store, descriptor, { name: "deposits" });
+
+const offline = new StreamdClient({ adapter: new IndexedDbStoreAdapter(store) });
+const recent = await offline.getEvents(descriptor, { fromVersion: "earliest", orderBy: "desc", limit: 20 });
+```
+
+- **Resuming.** Each batch and the cursor under `name` land in one transaction, so a closed tab loses
+  and repeats nothing. A saved cursor beats any start you give, except `cursor`. Two tabs storing the
+  same descriptor write the same rows and do the reads twice; `TabSharedAdapter` shares the reads.
+- **What it serves.** `module` descriptors, a type without arguments matching every instantiation, and
+  `eventsAt`'s lookup by version. It holds only what your subscriptions caught, so an event type you
+  never stored reads as empty.
+- **Room.** The browser caps an origin's storage. A write past the cap rejects naming the quota, which
+  reaches `onError` and stops the subscription with its cursor unmoved. Call
+  `store.prune({ beforeVersion })` to stay under it: a read below that version then fails with a `410`
+  instead of looking empty. The browser may also evict everything unless the app calls
+  `navigator.storage.persist()`.
+- **Forgetting.** `store.clear()` deletes events, cursors and the pruned edge, for example on sign-out.
+  A `storeEvents` subscription still running, in any tab, then fails on its next batch and ends, so
+  start it again.
+  Each `namespace` is its own database, `streamd-events-<namespace>`: use one per network.
+- **Sui types** are stored as the node names them, so read them back in long form
+  (`0x0000...0002::kiosk::ItemListed`).
+
 ## Store events in Postgres
 
 `@streamd/store-postgres` does what `@streamd/store-sqlite` does, over a Postgres client you
@@ -4698,9 +4793,26 @@ function Feed() {
   `withAssetInfo`, `withValue`, `withNames`) change by value, aborting the read it replaces; a
   `null` or `undefined` hash reads nothing. To explain an unsigned transaction, call
   `client.explain` directly.
-- These five need an `AptosClient` (`ActivityClient`, `SwapsClient`, `SalesClient`,
-  `PositionsClient`, `ExplainClient`); given another client they throw a `StreamdError` naming
-  the method.
+- **`useProposals(options?)`**, **`useStakePools(options?)`** and
+  **`useMultisig(address, options?)`** run `client.proposals`, `client.stakePools` and
+  `client.multisig` with `usePositions`' lifecycle and statuses, returning
+  `{ proposals, error, status }` (a `ReadonlyMap` of `Proposal` by id),
+  `{ pools, error, status }` (`StakePool` by long-form address) and
+  `{ state, error, status, preview }` (the `MultisigState`, `undefined` until the start read
+  finishes; a `null` or `undefined` address waits). The monitors update their records in place,
+  so the hooks hand out copies: the whole state when it is ready, then on each change a new map
+  in which only the changed record is a new object, so a memoised row re-renders exactly when its
+  record changed. `preview(seq, options?)` is stable across renders and simulates through the
+  running monitor, rejecting with a `StreamdError` while none runs.
+
+  ```tsx
+  const { proposals } = useProposals({ fromVersion: 8200000000n });
+  const { state, preview } = useMultisig(treasury);
+  const next = state && (await preview(state.lastResolved + 1n));
+  ```
+- These eight need an `AptosClient` (`ActivityClient`, `SwapsClient`, `SalesClient`,
+  `PositionsClient`, `ExplainClient`, `ProposalsClient`, `StakePoolsClient`,
+  `MultisigClient`); given another client they throw a `StreamdError` naming the method.
 - **Keyed by value.** Inline descriptors and options are compared by value (bigints
   included), so a re-render with an equal one keeps the subscription or result. A different
   one resubscribes, starting `events` empty, or refetches, aborting the request it replaces.
@@ -4740,7 +4852,20 @@ ended stay listed as `ended`, with their final snapshot, so a walk that gave up 
 you choose (`{ fullnode: a, archive: b }`), it adds requests, errors, rate-limited calls and
 p50, p95 and max latency per method.
 
-- **Props.** `client` (else the provider's), `metrics`, `interval` (how often it re-reads, in
+- **Requests.** Wrap the adapter with `requestLog(adapter, { limit? })`, give the client its
+  `adapter` and the panel the log, and a second view lists the last `limit` (default 100)
+  `fetchEvents` calls, newest first: how long ago, the descriptor, how many events came back,
+  whether the cursor moved, `hasMore`, `final`, the latency and any error. The log keeps no event
+  or cursor value, and `log.entries()` reads it from code. Wrapped outermost it sees what the
+  client asked for; inside a `CachingAdapter`, only what reached the source.
+
+  ```tsx
+  const requests = requestLog(new FullnodeScanAdapter(aptos));
+  const streamd = new AptosClient({ aptos, adapter: requests.adapter });
+
+  <StreamdDevtools client={streamd} requests={requests} />
+  ```
+- **Props.** `client` (else the provider's), `metrics`, `requests`, `interval` (how often it re-reads, in
   ms, default 1000; anything but a positive number throws) and `defaultOpen` (default `false`).
 - **Read-only.** It offers no pause, resume, stop or cursor control.
 - **Secrets.** It shows no node URL or adapter setting: sources are named by your labels, and
@@ -4766,6 +4891,40 @@ const streamd = new AptosClient({ aptos, maxRequestsPerSecond: 2 });
 ```
 
 The argument is a per-request timeout in ms. It does not retry; the poller's backoff does.
+
+## React Native
+
+`@streamd/core`, `@streamd/aptos` and `@streamd/react` run unmodified on React Native with
+Hermes, with no polyfill, Metro config or `clientConfig`. Install them beside the Aptos SDK and
+use [the hooks](#react-hooks) as in a browser:
+
+```tsx
+const client = new AptosClient({
+  aptos: new Aptos(new AptosConfig({ network: Network.MAINNET, client: sendOnce(30_000) })),
+});
+```
+
+`sendOnce` keeps a rate limit's status, as [in the browser](#fullnode-errors-in-the-browser).
+[`examples/expo`](examples/expo) is a runnable app over the packages built from this repository.
+
+- **What to follow.** Prefer `handle` and `account` descriptors, which have endpoints of their
+  own. A `module` descriptor downloads every transaction, about 2 MB per hundred on mainnet, and
+  in the example app it fell steadily behind the head. Give a `handle` a start, such as
+  `fromVersion: -100n`: without one it is read from its first event, which public nodes have
+  pruned.
+- **Background.** iOS suspends a backgrounded app, so polling stops. On return the subscription
+  continues from its cursor and reads the events it missed: after 30 seconds away the example
+  caught up in about five. `useEvents` keeps only the newest `maxEvents`, so use `client.on` to
+  handle every event. An app the system has ended starts again as a new one; save a cursor if
+  that matters.
+- **Missing in Hermes.** `crypto.subtle`, so `verifyWebhook` throws (verify webhooks on a
+  server), and `Symbol.dispose`, so call `unsubscribe()` and `destroy()` rather than `using`.
+- **API keys.** A key in an app's bundle can be read by anyone who has the app. Do not embed one.
+- **Metro warnings** about the `exports` of `@aptos-labs/aptos-client` and `@noble/hashes` come
+  from the SDK's dependencies and are harmless.
+- **Tested** on Expo 58, React Native 0.88 and an iOS 18 simulator. Nothing used is specific to
+  Expo, but a bare React Native app, Android and physical devices are untested, and so is
+  `@streamd/sui`.
 
 ## Playground
 
@@ -4953,7 +5112,8 @@ streamd check --chain sui 0x3::validator::StakingRequestEvent
 - `store`'s default cursor name starts `sui:`, as `sui:mainnet:<descriptor>`, so one database
   can hold both chains without either resuming from the other's cursor.
 - `@streamd/sui` and `@mysten/sui` are optional peer dependencies imported only for `--chain sui`;
-  without them installed, `--chain sui` exits 1 with `--chain sui needs @mysten/sui installed`.
+  without them installed, `--chain sui` exits 1 with
+  `--chain sui needs @streamd/sui and @mysten/sui installed`.
 
 ### Filter events
 
@@ -5015,6 +5175,84 @@ on an array; an empty entry or segment, or a leading `*`, exits `2`. The paths a
 database keep separate positions. A `--cursor-file` does not: give each filter its own. The flags
 work the same under `--chain sui`, where `sender` and `entryFunction` come from the transaction.
 
+### Add sender names
+
+`--with-names` on `tail`, `query`, `watch` and `transfers` looks up the primary name of each
+printed event's sender and adds it as `senderName`, through the client's
+[name cache](#sender-names):
+
+```sh
+streamd query --with-names --from-time 1m --limit 5 0x1::fungible_asset::Withdraw
+streamd transfers --with-names --chain sui --limit 5 --batch-size 500
+```
+
+`senderName` is the name the sender has now, even on old events. It is `null` when the sender has
+no name, and absent when the event has no sender. Only
+events that pass the filter flags are looked up, one request per new sender. With
+`tail --format pretty` the name takes the address's place in the sender column. A lookup that
+fails ends `query` with exit `1`; a followed command retries the page.
+
+It needs a chain with names: Aptos mainnet, or `--chain sui`. Other Aptos networks are refused
+with exit `2`, and so is `--replay`, since a recording holds no names.
+
+### Run a view at each event
+
+`--view` on `tail`, `query`, `watch` and `transfers` runs a view function at each printed event's
+own version, and adds what it returned to the line as `state`, a JSON array with one entry per
+return value (the [`withState`](#state-at-the-events-version) option):
+
+```sh
+# each deposit with its store's balance just after it
+streamd query --from-time 10s --limit 3 0x1::fungible_asset::Deposit \
+  --view 0x1::fungible_asset::balance --type-arg 0x1::fungible_asset::FungibleStore --arg field:store
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--view <address>::<module>::<function>` | the view function |
+| `--type-arg <type>` | a type argument, repeatable in order |
+| `--arg field:<path>` | the value at a dotted path in the event's `data`, such as `field:legs.0.amount` |
+| `--arg sender` | the address that signed the event's transaction |
+| `--arg <type>:<value>` | a literal: `address:0x1`, `bool:true`, `u8:5` up to `u256:5`, `string:text` or `hex:0x00ff` |
+
+- **Cost.** One request per printed event, after the filter flags, so narrow a busy type first.
+- **Missing values.** An event without the field or sender an argument names ends `query` with
+  exit `1`; a followed command reports it and skips the event.
+- **Failing views.** A view that aborts ends `query` with exit `1` too. A followed command retries
+  the page, and stops once its error budget is spent.
+- **Pruned versions.** The node must still hold the state at the event's version; `--archive`
+  answers older ones.
+- **Recordings.** Under `--replay`, a view must be in the recording. `--chain sui` is refused, since
+  Sui runs no view at a past version. With `tail --format pretty` the state follows the payload.
+
+### Print whole transactions
+
+`--by-transaction` on `tail` and `query` prints one JSON line per transaction, holding all of its
+matching events, through [`onTransaction`](#group-by-transaction) and `getTransactions`.
+`--and` merges another descriptor, so one line can hold both sides of a transfer:
+
+```sh
+streamd query --by-transaction --from-time 10s --limit 5 \
+  0x1::fungible_asset::Withdraw --and 0x1::fungible_asset::Deposit
+# a wallet's own transactions beside every change to one resource
+streamd tail --by-transaction --account 0x9f... --and --account 0x9f... --resource 0x1::account::Account
+```
+
+```json
+{"version":"7984000012","transactionHash":"0x5c...","sender":"0x9f...","timestamp":"1763130000000000","entryFunction":{...},"events":[{"type":"0x1::fungible_asset::Withdraw",...},{"type":"0x1::fungible_asset::Deposit",...}]}
+```
+
+- **Each event** has the fields a `tail` line has.
+- **After `--and`** come event types or descriptor flags only (`--account`, `--handle`, `--field`,
+  `--creation-number`, `--resource`), so put every other option before the first `--and`.
+- **Filters** and `--decode`, `--with-names` and `--view` apply to each event first; a transaction
+  with no match prints nothing. `--limit` counts transactions.
+- **`--cursor-file`** works on `tail` with one descriptor, and is refused with `--and`, since merged
+  walks have no single position. The position saved moves a page at a time, so a restart can reprint
+  transactions, and a run ended by `--limit` reprints from the start of its last page. A file saved
+  by a plain `tail` is refused with exit `1`.
+- `query` holds the range's transactions in memory before printing. `--format pretty` is refused.
+
 ### Forward events to a webhook
 
 `streamd forward` follows the same descriptors as `tail` and POSTs each batch of matching
@@ -5039,6 +5277,7 @@ streamd forward --to https://hooks.example.com/aptos \
 | `--header 'Name: value'` | extra request header, repeatable |
 | `--secret <key>` | sign each body (or set `STREAMD_WEBHOOK_SECRET`, which keeps it out of `ps` and shell history) |
 | `--batch-size <n>` | most events per POST (default `25`); a page larger than it, since sources return whole transactions, goes in several |
+| `--replay-speed <n>` | with `--to-version`: deliver at chain pace times `n`; see [Replaying at chain pace](#replaying-at-chain-pace) |
 | `--to-version <n>` | deliver the range up to this version, then exit `0` |
 
 `--network`, `--node-url`, `--from-version` and `--poll-interval` work as for `tail`.
@@ -5073,7 +5312,8 @@ export default {
 It runs wherever Web Crypto does (browsers, edge workers, Bun, Deno, Node 19+) and compares in
 constant time through `crypto.subtle.verify`. A string body is read as UTF-8. A missing or
 malformed header, a changed body or another secret gives `false`; the hex may be either case.
-An empty secret, a body that is neither a string nor a `Uint8Array`, or a runtime without
+Pass several secrets, `[next, current]`, while replacing one, and any of them may have signed.
+An empty secret or list, a body that is neither a string nor a `Uint8Array`, or a runtime without
 `crypto.subtle` throws a `StreamdError`.
 
 The sending side is in core too, for code that posts its own webhooks the way `forward` and the
@@ -5115,6 +5355,23 @@ Bun.serve({ port: 8787, fetch: receive });
 ```sh
 streamd forward --to http://127.0.0.1:8787 --secret "$STREAMD_WEBHOOK_SECRET" 0x1::coin::DepositEvent
 ```
+
+`secret` also takes a list, so a receiver accepts the old and the new one while you replace it.
+
+Under `node:http` or Express, wrap it with `toNodeHandler` from `@streamd/receiver/node`:
+
+```ts
+import { createServer } from "node:http";
+import { toNodeHandler } from "@streamd/receiver/node";
+
+createServer(toNodeHandler(receive)).listen(8787);
+// or, in Express, before any body parser
+app.post("/hook", toNodeHandler(receive));
+```
+
+The body is streamed, so one over `maxBodyBytes` is refused as it arrives. The signature covers the
+raw bytes, so mount the route before `express.json()`: a body it already parsed answers `500`
+saying so, while one kept by `express.raw()` is used. It takes `createAlertReceiver`'s handler too.
 
 Each request is checked in order, and nothing is parsed before the signature holds:
 
@@ -5345,6 +5602,29 @@ without moving the cursor; `1` when a batch fails past its retries or fails at o
 or Kafka client cannot be loaded, the subscription stops on an error, the cursor file cannot be read or
 written, or `--to-version` is above the head; `2` for invalid arguments. Run it under a supervisor that restarts on `1`.
 
+#### Replaying at chain pace
+
+`--replay-speed <n>` spaces a `--to-version` range out as it happened, `n` times faster, to try a
+receiver against realistic traffic. `1` is real time, `60` plays an hour in a minute and `0.5`
+runs at half speed:
+
+```sh
+streamd forward --to http://localhost:3000/hook --from-version 3000000000 \
+  --to-version 3000002000 --replay-speed 10 0x1::coin::CoinDeposit
+```
+
+- Each delivery holds the events of one block time, at most `--batch-size` of them, and is due at
+  its chain time over `<n>` after the first. Late deliveries go out at once until the replay has
+  caught up.
+- A page of up to 1000 events is read, played, then the next is read, so expect a pause between
+  pages, and no pace faster than the source can be read. A module event type is a scan of every
+  transaction, which a public Aptos mainnet node may serve slower than real time; use a node of
+  your own, or a lower speed, when the pace matters.
+- The cursor file means what it always does, and moves once a page is delivered. A run stopped
+  part way through a page delivers that whole page again. `--batch-size` also sets the page size,
+  so a small one repeats less and reads more slowly.
+- It works with every kind of `--to`. Event handles are refused, since their events carry no time.
+
 ### Alert on thresholds
 
 `streamd alert` follows the rules in a JSON file and POSTs one alert to a webhook the first time
@@ -5529,6 +5809,29 @@ redelivery of an alert still being handled `503`, both of which `streamd alert` 
 otherwise, repeats included. `onError` is told what caused a `400` or `500`. `streamd positions
 --to` alerts have another shape and are not read by it.
 
+**Try rules on history first.** `--dry-run` reads a past range and prints the alerts the rules
+would have sent, one JSON line each, exactly as the webhook would have received them. It sends
+nothing and neither reads nor writes a cursor file:
+
+```sh
+streamd alert --rules rules.json --dry-run --from-time 1m
+streamd alert --rules rules.json --dry-run --from-version 7984000000 --to-version 7984010000
+```
+
+Rules run one after another, those over the same descriptor reusing the pages already read, each
+ending with a summary on stderr. For an anomaly rule,
+`baselineWindows` is how many closed windows its baseline ended with, so a rule that stayed quiet
+because it never had `minBaseline` windows can be told from one that never left its band:
+
+```json
+{"backtest":{"rule":"fee-rate","events":41873,"alerts":0,"baselineWindows":4}}
+```
+
+It needs `--from-version` or `--from-time`; `--to-version` defaults to the head, and is refused
+without `--dry-run`. The delivery flags, `--cursor-file` and `--poll-interval` are refused with it.
+As in a live run, the window still open at the end is not judged as `below`. Unlike one, a field
+that fails `decode` ends the run with exit `1` rather than being skipped.
+
 **The cursor file** holds one JSON object: each rule's cursor beside its open window (start,
 count or sum, and whether it alerted; for an anomaly rule also `history`, the baseline's values
 oldest first, and `partial` on the first window), written atomically after each delivered page and on exit.
@@ -5598,6 +5901,35 @@ streamd query --cache pages.db --from-version 7984000000 --to-version 7984001000
   a read or write that fails later, counts as a miss: the page comes from the node, and the first
   such failure is reported on stderr.
 - **Sui.** `SuiAdapter` never marks a page settled, so `--cache` with `--chain sui` is refused.
+
+### Count and total a range
+
+`streamd count` reads a closed range and prints totals rather than events:
+
+```sh
+# how many deposits in the last ten seconds
+streamd count --from-time 10s 0x1::fungible_asset::Deposit
+# with the amounts added up, one line per store, largest total first
+streamd count --from-time 10s --sum amount --group-by store 0x1::fungible_asset::Deposit
+```
+
+```json
+{"group":"0x5b...","count":"12","sum":"48210000000"}
+{"group":"0x9f...","count":"3","sum":"150000000"}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--from-version <n>`, `--from-time <t>` | where the range starts (one is required) |
+| `--to-version <n \| head>` | where it ends (default the head, read once) |
+| `--sum <path>` | total the integer at this dotted path in the event's `data`, at full precision |
+| `--group-by <path>` | one line per value of this field, by total, or by count without `--sum` |
+
+It takes `query`'s descriptors, [filter flags](#filter-events) and node flags, on Aptos and `--chain sui`.
+A missing `--sum` field adds nothing, and one that is not an integer exits `1`. Events without the
+`--group-by` field are left out, their number reported on stderr. Addresses are grouped as the
+chain reports them. Nothing is printed until the whole range is read, and an interrupt prints
+nothing and exits `130`, since a partial total would look complete.
 
 ### Inspect a resource over time
 
@@ -5671,6 +6003,7 @@ base units as a decimal string and `from` or `to` left out when that side is unk
 | `--asset <asset>` | only this asset: on Aptos a fungible-asset metadata or token object address (`0xa` for APT), a coin type or a legacy token id; under `--chain sui` a coin type |
 | `--account <address or name>` | only what this account sent or received: an address, an ANS name on Aptos mainnet, or a SuiNS name under `--chain sui`, resolved once |
 | `--with-asset-info` | add `symbol` and `decimals` to each record, read once per asset |
+| `--with-names` | add the sender's primary name as `senderName`; see [Add sender names](#add-sender-names) |
 | `--to-version <n \| head>` | read the range up to this version, or the head read once, then exit; needs `--from-version` or `--from-time` |
 | `--order <asc \| desc>` | with `--to-version`: oldest or newest first (default `asc`) |
 | `--limit <n>` | exit after printing `n` records |
@@ -5772,6 +6105,36 @@ breaking; `--limit` counts printed publishes, so one past it is not judged. Foll
 `1` right after printing the first breaking publish. The cursor file moves per page, so a rerun
 may report that publish again rather than skip it. Exit codes are otherwise `transfers`'s.
 Aptos only: `--chain sui` exits `2`.
+
+### Object history
+
+`streamd provenance <object>` prints the [history of one Aptos object](#object-provenance), a
+`0x4` token or any `0x1::object` object, as one JSON line per transaction that touched it:
+followed from the Indexer's processed version through `AptosClient.provenance()`, or over a
+closed range with `--to-version <n | head>` through `getProvenance()`.
+
+```sh
+# a token's whole history, through the archive for versions the fullnode pruned
+streamd provenance 0x5a1f... --from-version 0 --to-version head --archive default
+# its newest five changes, newest first
+streamd provenance 0x5a1f... --from-version 0 --to-version head --order desc --limit 5
+# follow it, resuming across restarts
+streamd provenance 0x5a1f... --cursor-file token.cursor
+```
+
+- **Lines.** Each line is the record as `tail` prints an event: `data` is the `Provenance`
+  (`actions` with `mint`, `transfer`, `mutation` and `burn`, every changed resource under
+  `changes`, the decoded `properties`), bigints as decimal strings.
+- **Flags.** The record walk flags `transfers` takes (`--from-version`, `--from-time`,
+  `--to-version`, `--order`, `--limit`, and for following `--cursor-file`, `--poll-interval`
+  and `--batch-size`), `--indexer <url>` for the Indexer that lists the transactions (the
+  network's by default, given `--api-key` only without `--node-url`, as `activity` builds it),
+  and the read flags; `--archive` answers versions the fullnode pruned. The object is an address
+  (names are refused).
+
+Exit codes: `0` when the range is printed, at `--limit`, on Ctrl-C or when stdout closes, `1`
+when a read, a write or the cursor file fails, and `2` for invalid arguments. Aptos only:
+`--chain sui` exits `2`.
 
 ### Account activity and fund-flow traces
 
@@ -5921,6 +6284,43 @@ streamd positions echelon
 Exit codes: `0` on Ctrl-C (or when stdout closes), `1` when the start read fails, the monitor
 stops after `maxErrors`, a write fails or an alert is not delivered past its retries, and `2`
 for invalid arguments. Aptos only: `--chain sui` exits `2`.
+
+### Follow governance, stake pools and multisig accounts
+
+`streamd proposals`, `streamd stake-pools` and `streamd multisig <address>` follow
+[governance proposals](#governance-proposals), [stake pools](#stake-pools) and one
+[multisig account](#multisig-accounts) through `AptosClient.proposals()`, `stakePools()` and
+`multisig()`: the monitor's whole state once it is ready, then a line each time an event changes
+it.
+
+```sh
+# proposals created or voted on from version 8,200,000,000 on, stopping after three changes
+streamd proposals --from-version 8200000000 --limit 3
+# every stake pool paid from a recent version on
+streamd stake-pools --from-version 8238000000
+# one multisig account, from the head
+streamd multisig 0x5229...
+```
+
+- **Lines.** Each stdout line is one record as the client keeps it, bigints as decimal strings:
+  a `Proposal` for `proposals`, a `StakePool` for `stake-pools`, the `MultisigState` for
+  `multisig`. Maps are written as arrays of their values (a pool's `delegators`, a multisig's
+  `pending`), each value carrying its own key (`address`, `sequenceNumber`). The opening lines
+  are the ready state (every proposal by id, every pool, or the one account); each later line is
+  one `onChange`, the record after that event. A pool's line carries its whole history, so it
+  grows each epoch.
+- **Flags.** `--limit <n>` exits after `n` change lines (the opening lines are not counted).
+  `--from-version <n>` is where `proposals` and `stake-pools` start folding; without it they
+  fold from the start of history, which a module scan of mainnet cannot finish, so give one (or
+  a `--node-url` that serves that far, with `--archive` for the legacy proposal handles). For
+  `multisig` it reads the state at the version before `n` (at least `1`) and folds every change
+  from there; without it the state is read at the head. The read flags are `positions`'s.
+  Following mainnet live through a module scan needs an `--api-key`, since the anonymous limit
+  is soon spent.
+
+Exit codes: `0` on Ctrl-C, at `--limit` or when stdout closes, `1` when the start read fails, the
+monitor stops after `maxErrors` or a write fails, and `2` for invalid arguments. Aptos only:
+`--chain sui` exits `2`.
 
 ### Follow balances
 
@@ -6105,7 +6505,7 @@ streamd explain --json 0x5d16bc7f... | jq '.balanceChanges'
 decimal string. It takes `--timeout`, `--network`, `--node-url` (repeatable), `--archive`,
 `--api-key` and `--stats` as `tx` does. A failed transaction is still printed, with its gas and no
 transfers, and then exits 1 with its VM status on stderr; otherwise the exit codes are `tx`'s.
-Aptos only: `--chain sui` exits 2, since Sui has no explainer yet.
+Aptos only: `--chain sui` exits 2, since the command has no Sui output yet; `SuiClient.explain` does the same from code.
 
 ### Check event types
 
@@ -6152,6 +6552,32 @@ With `--cache <file>`, as on [`query`](#query-a-range), settled pages come from 
 has them. The recorder sits above the cache, so the recording holds every call either way and
 replays the same.
 
+#### Replay a recording from the command line
+
+`--replay <file>` on `query`, `tail`, `transfers` and `tx` answers every read from a recording
+(what `record` writes, or any `recordingAdapter` JSON) through `replayAdapter`, with no node:
+
+```sh
+streamd query --replay deposits.json --from-version 7984000000 --to-version 7984000500 \
+  0x1::fungible_asset::Deposit
+streamd tail --replay deposits.json --from-version 7984000000 0x1::fungible_asset::Deposit
+```
+
+- **Matching.** Requests match exactly, so give the flags the recording was made with (`record`
+  prints them). One allowance: a request with no `toVersion`, as `tail` and a followed
+  `transfers` make, also takes the page the same request recorded with one, a prefix of what it
+  asks for. That is what lets `tail` play back a `record` file.
+- **Misses.** A request the recording does not hold fails with a `StreamdError` naming it (the
+  method, the descriptor and the options), which a query does not retry and a subscription stops
+  on at once. So `query`, `tx` and a `transfers` range exit `1` naming it, and `tail` or a
+  followed `transfers` prints everything the recording holds, then exits `1` at the first
+  request past it; `--limit` ends a follow at a count with `0` instead. `record` writes only
+  `fetchEvents` calls, so `tx` and `transfers` (which also read transactions and views) replay
+  only recordings that captured those calls.
+- **Refused.** `--node-url`, `--archive`, `--cache` and `--stats` name or count a source, so they
+  cannot be combined with `--replay` (exit `2`), nor can `--chain sui`, whose transfers read the
+  node past the adapter. An unreadable or malformed file exits `1` with the reason.
+
 ### Compare two nodes
 
 `streamd compare` reads one range from two fullnodes through
@@ -6174,6 +6600,59 @@ there as missing and extra.
 The range is required and at most 100,000 versions; `--max-pages` (default 10) caps each walk and
 `--limit` sets the page size. It exits 0 when the nodes agree, 1 when they disagree, a node fails
 or no window was compared, and 2 for bad usage.
+
+### Read through a gateway
+
+`tail`, `query`, `forward`, `store` and `watch` take `--gateway <url>` to read through a running
+[`streamd serve`](#serve-a-gateway) instead of a node, so many commands share its node and API key:
+
+```sh
+streamd serve --token "$TOKEN"
+STREAMD_GATEWAY_TOKEN="$TOKEN" streamd tail --gateway http://127.0.0.1:8787 0x1::fungible_asset::Deposit
+```
+
+- **Sharing.** A `tail` or `watch` with no start follows the gateway's live topic, which every client
+  of the same descriptor shares. If a gateway without `--db` restarts, or its requests fail for about a
+  minute, that position is gone, and the command exits
+  `1` once its retries run out, about five minutes. A gateway follows 32 topics unless `serve` is given
+  `--max-topics`, and a `watch` takes one per address.
+- **Saved positions.** `forward`, `store`, `tail --by-transaction`, and `tail` or `watch` with `--cursor-file` read through the
+  gateway's node instead of a topic, so they resume after a restart. So does a `tail` or
+  `watch` that polls less often than every 10 seconds. A cursor saved
+  through a gateway does not work against a node, or the reverse, so give each its own file.
+  `store` names its cursor by the gateway's URL.
+- **Refused**, with exit `2`: the flags that name or count a node (`--network`, `--node-url`,
+  `--api-key`, `--archive`, `--cache`, `--stats`), and what a gateway does not serve (`--from-time`,
+  `--with-names`, `--view`, `store --records` and `--tables`, and `--and` on
+  `tail`, since each descriptor is read apart and a transaction could come out in two). For a gateway over Sui add `--chain sui`,
+  so descriptors are checked as Sui's.
+- **The token** comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and is never printed. A URL that carries
+  credentials or a query is refused.
+
+### Check a node or a gateway
+
+`streamd conformance` runs [`checkAdapter`](#data-sources-and-their-limits) against one source and
+prints how it does on each rule an event source must keep, such as order, cursors that advance
+and lookups that agree with the walk:
+
+```sh
+streamd conformance --node-url http://my-node:8080/v1 0x1::transaction_fee::FeeStatement
+streamd conformance --gateway http://127.0.0.1:8787 0x1::transaction_fee::FeeStatement
+```
+
+Each rule is a JSON line, `{"kind":"rule","rule","status","message"?}`, with `status` `pass`,
+`fail` or `skip` and the reason for the last two. A last line, `"kind":"summary"`, gives `ok`, the
+counts and the pages fetched. It exits 0 when no rule failed, 1 when one did or the source could
+not be read, and 2 for bad usage.
+
+- It takes any descriptor `tail` takes, on Aptos or `--chain sui`. Pick one with recent events: a
+  walk that finds none passes, with the rules that need an event skipped.
+- `--from-version` sets where the walk starts, `--limit` its page size (default 25) and
+  `--max-pages` its length (default 3), so it makes at most `--max-pages` plus 10 calls.
+- With `--gateway`, the token comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and the node flags
+  are refused. The rules for blocks, transactions and views are skipped, since a gateway serves
+  none of them.
+- The view rule is always skipped, since no view function exists on every chain.
 
 ### Monitor several nodes
 
@@ -6278,11 +6757,35 @@ the commands that read events (`--network`, `--node-url`, `--api-key`, `--archiv
 | --- | --- | --- |
 | `--listen [host:]port` | `127.0.0.1:8787` | any host but loopback needs a token |
 | `--token` or `STREAMD_GATEWAY_TOKEN` | none | required on every request as `Authorization: Bearer <t>`, or `?access_token=<t>` where a browser cannot set headers (`EventSource`, `WebSocket`); query strings can end up in logs |
+| `--token-file <file>` | none | tokens that each open only some routes, below |
 | `--allow-origin <origin>` | none | browser origins sent CORS headers and allowed to open WebSockets, repeatable, or `*` |
 | `--max-topics <n>` | 32 | descriptors followed at once; a new one past it answers 503 |
 | `--max-connections <n>` | 1000 | open SSE and WebSocket streams; past it, 503 |
+| `--db <file>` | none | keeps each topic's events in SQLite, so clients resume across a restart |
 | `--webhooks <file>` | none | enables the webhook API, keeping webhooks and their cursors in the file |
 | `--webhook-allow-private` | off | lets webhook targets be non-public addresses |
+
+**Tokens for some routes.** `--token` opens everything, so keep it off web pages. `--token-file` lists
+tokens that each open only their scopes, and works with or without `--token`:
+
+```json
+{
+  "tokens": [
+    { "name": "web page", "token": "<16 or more ASCII characters>", "scopes": ["streams"] },
+    { "name": "backend", "token": "<another>", "scopes": ["fetch", "webhooks"] }
+  ]
+}
+```
+
+| Scope | Opens |
+| --- | --- |
+| `streams` | `/v1/events` and `/v1/ws` |
+| `fetch` | `/v1/fetch`, `/v1/head` and `/v1/earliest`: `GatewayAdapter`, and the CLI's `--gateway` |
+| `webhooks` | every `/v1/webhooks` route, on every webhook, whoever registered it |
+
+A route outside a token's scopes answers 403. `/v1/status` and `/metrics` open only to `--token`. The
+file is read once, at the start, and a bad one stops `serve` with exit code 1. A token in a web page can
+be copied by anyone who opens the page: it limits what they can do, not who can do it.
 
 Clients name the descriptor as JSON in a `descriptor` query parameter, with `creationNumber`
 as a decimal string:
@@ -6319,11 +6822,27 @@ events. A stream opens with the id it starts after (an SSE `id:` with no data, o
 newest event, or, given `Last-Event-ID` (which `EventSource`
 sends by itself on reconnect) or `?lastEventId=` (for WebSockets), right after that id, with no
 gap and no repeat. Each topic keeps its last 1000 events, and lingers 60 seconds after its last
-client leaves. A resume point the topic no longer holds, or one from before the gateway
-restarted, answers 410: start the stream again, and read what was missed by version with a
+client leaves. A resume point the topic no longer holds, or, without `--db`, one from before the
+gateway restarted, answers 410: start the stream again, and read what was missed by version with a
 query.
 
-**Slow clients.** A stream more than 1 MiB behind is dropped (WebSocket code 1013), its queue
+**Across a restart.** With `--db <file>`, each topic's last 100,000 events and its position are kept in
+a SQLite file. A gateway restarted on it carries on from that position with the same ids, so a client
+that reconnects gets what arrived in between, with no gap and no repeat.
+
+- **An hour's limit.** A topic last saved more than an hour ago starts again at the head, and its ids
+  answer 410: catching up would walk everything since. Its rows are deleted a few at a time. The file
+  keeps its size, and SQLite reuses the space.
+- **A new client** can get older events. A topic nobody has followed for up to an hour is reopened where
+  it stopped, so its first client also gets what arrived since, as does one joining during that catch-up.
+- **One gateway per file,** and one source: topics saved for another network or set of node URLs are
+  not reopened.
+- **A write that fails** ends the topic, telling its clients (a `GatewayAdapter` read answers 503 until
+  the topic works again), since an id that was not saved could name
+  another event later.
+
+**Slow clients.** A stream resuming from an older id is sent its events as fast as its client reads
+them. A live stream more than 1 MiB behind is dropped (WebSocket code 1013), its queue
 discarded, rather than buffered without bound. Its client reconnects and resumes from its last id while the topic still
 holds it.
 
@@ -6341,6 +6860,13 @@ streamd.on(descriptor, (event) => console.log(event));                    // the
 const recent = await streamd.getEvents(descriptor, { fromVersion: -1000n }); // the gateway's node
 ```
 
+For whole transactions, give `onTransaction` one descriptor and the adapter `durable: true`: a topic's
+page can end inside a transaction. Follow a list of descriptors against a node instead, since a
+gateway reads each one apart and could split a transaction.
+
+Pass `durable: true` when you save the cursor and resume later. A walk with no start then reads the
+gateway's node, starting where the node would, since a topic's cursor is lost when a gateway without `--db` restarts.
+
 A walk with no start follows the gateway's topic from its newest event, as its streams do,
 whatever the source would do with no start. A walk with a start, an end, an offset or
 newest-first order reads the gateway's node, identical requests within a poll interval sharing
@@ -6351,12 +6877,30 @@ CORS preflight `--allow-origin` governs. With no token, the gateway answers only
 `Host` is loopback, which refuses a page that rebinds its own name to 127.0.0.1. Block lookups, `fromTime`, transaction lookups, simulations and views are not served.
 `where` and `decode` run in the client as usual.
 
+**From a file.** `--from-file <file>` answers from saved [`streamd tail`](#command-line) output
+instead of a node, for demos, offline work and testing a client:
+
+```sh
+streamd tail --limit 20 0x1::transaction_fee::FeeStatement > fees.jsonl
+bun x streamd serve --from-file fees.jsonl
+```
+
+- A topic starts at the beginning of the file, so the first stream on a descriptor gets every
+  matching event at once. A stream that joins a running topic gets only what comes after it,
+  which for a file is nothing: resume from an id, or read by version through `GatewayAdapter`.
+- The file is read once, at the start. One that cannot be read, or a line that is not an event,
+  exits 1 naming the line.
+- Follow `module` descriptors. Saved events do not say which account or handle they came from,
+  so an `account` or `handle` descriptor matches events of any, and `object` is refused.
+- The node flags are refused, and so is `--webhooks`, whose saved cursors would be positions in
+  the file.
+
 `GET /v1/status` lists each topic (descriptor, clients, last id, events held), the open
 stream count and the number of registered webhooks.
 
 **Metrics.** `GET /metrics` answers Prometheus text exposition
-(`text/plain; version=0.0.4; charset=utf-8`) under the same rule as `/v1/status`: the token
-when one is set, as `Authorization: Bearer` (Prometheus's `authorization` scrape setting) or
+(`text/plain; version=0.0.4; charset=utf-8`) under the same rule as `/v1/status`: `--token`'s
+token when any token is set, as `Authorization: Bearer` (Prometheus's `authorization` scrape setting) or
 `?access_token=`, and otherwise only a loopback `Host`. It sits at `/metrics` rather than under
 `/v1`, since that is Prometheus's default path and the format carries its own version.
 
@@ -6407,8 +6951,9 @@ curl -X POST http://127.0.0.1:8787/v1/webhooks -H "content-type: application/jso
 | `GET /v1/webhooks/<id>` | one webhook |
 | `DELETE /v1/webhooks/<id>` | 204; it stops at once, abandoning a POST in flight |
 | `POST /v1/webhooks/<id>/resume` | restarts a failed webhook from its cursor |
+| `POST /v1/webhooks/<id>/rotate` | the webhook with a new `secret`, returned only here, and `secretChangesAt`, when POSTs start being signed with it |
 
-The routes take the gateway's token like every other, and exist only with `--webhooks`.
+The routes take `--token`'s token or one with the `webhooks` scope, and exist only with `--webhooks`.
 Without a token they refuse any request carrying an `Origin` header (403): a loopback gateway
 is reachable from every page its operator opens, so browsers are kept off the webhook API.
 
@@ -6423,6 +6968,12 @@ is reachable from every page its operator opens, so browsers are kept off the we
 - **A target that keeps failing.** Once a batch fails past its retries, or polling gives up,
   the webhook is marked `failed` with the reason in `lastError`, stops, and keeps its cursor.
   `resume` delivers from that page on. A failed webhook stays failed across restarts.
+- **Replacing a secret.** After `rotate`, POSTs are signed with the old secret for 24 hours, or for
+  the `graceSeconds` in a JSON body (0 to 2592000). Give the receiver both secrets
+  (`secret: [next, current]`) in that time and drop the old one a few minutes
+  after `secretChangesAt`, so a POST signed just before it still passes. For a leaked secret send `{"graceSeconds":0}`: POSTs are signed with the new one at once, and a receiver without
+  it answers `401`, which marks the webhook `failed` until you `resume` it. Rotating again before the
+  switch replaces the pending secret.
 - **Targets.** `http` or `https`, no credentials in the URL. The gateway refuses a host that
   is, or resolves to, a loopback, private, link-local, shared, multicast or reserved address,
   checked at registration and again before every POST, unless `--webhook-allow-private` is
@@ -6477,6 +7028,26 @@ sqlite3 dex.db 'SELECT protocol, count(*) FROM streamd_swaps GROUP BY protocol'
   are refused with `--records`. `--chain sui` takes only `transfers`, since `SuiClient` has no
   swaps or sales. `--from-version`, `--poll-interval`, `--postgres` and the exit codes are as
   for events.
+
+`--tables <address>::<module>` writes a module's events into typed tables, one per event struct
+with a column per field, through [`storeTables`](#typed-event-tables). It reads the ABIs from the
+node first, so there is no generated file to keep:
+
+```sh
+streamd store --db fees.db --tables 0x1::transaction_fee
+sqlite3 fees.db 'SELECT version, total_charge_gas_units FROM transaction_fee_fee_statement LIMIT 5'
+```
+
+- Repeat it for more modules, or give a bare `<address>` for every module there. Tables and
+  columns are the ones [`codegen --sql`](#generate-event-types) writes for the same targets, so
+  adding a target can rename a table when two of them share a name.
+- It works with `--db`, `--postgres` and `--chain sui`, and with `--sender`, `--function` and
+  `--where`. `--decode`, event types, the descriptor flags and `--records` are refused.
+- The cursor is saved under `tables:` and `--name`, or by default the network, targets and filter.
+- Only `#[event]` structs get a table, not legacy handle events. A module that cannot be read, or
+  targets with no event struct, exit 1 before the database is opened.
+- The ABIs are read once, at the start: restart it after an upgrade that adds an event.
+- `store stats` and `store prune` leave these tables alone.
 
 `--postgres <url>` writes to a Postgres database instead, through
 [`@streamd/store-postgres`](#store-events-in-postgres), with the same cursor names, resume,
@@ -6593,6 +7164,21 @@ It follows the table below, accepting `bigint` where a decimal string is expecte
 already through `decode` passes. Extra fields pass, so an upgraded module's new fields do not
 break old checks, and values of a type parameter are not checked. It checks shape, not
 identity: two event types with the same fields pass each other's check.
+
+`--json-schema` writes a JSON Schema (2020-12) instead, for validating events in any language:
+
+```sh
+streamd codegen --json-schema --out events.schema.json 0x1::fungible_asset
+streamd tail 0x1::fungible_asset::Deposit   # each line validates against events.schema.json
+```
+
+The document matches one event line: its `type` picks the schema of its `data`. Each type is also a
+definition, `#/$defs/Deposit`, under the name the TypeScript would have. Integers up to 32 bits are
+bounded integers and wider ones decimal strings, addresses, bytes and options are in the chain's own
+form, extra fields pass, and type arguments are not checked. Payloads of a resource's legacy event
+handles are included. It works with `--check`, `--watch` and `--chain sui`, and cannot be combined
+with `--validators`, `--arbitraries` or `--sql`. In code it is `generateJsonSchema` from
+`@streamd/codegen`.
 
 `--arbitraries` also writes an `arbitrary<Type>(rng)` generator for every generated type,
 returning a random value in the JSON form the node reports, with no dependencies. Use them to
@@ -6783,6 +7369,7 @@ repeated failures or a regeneration fails.
 | `--check` | compare with the `--out` file instead of writing it |
 | `--watch` | keep the `--out` file current as packages are published at the addresses |
 | `--validators`, `--arbitraries` | also write runtime checks, random payload generators |
+| `--json-schema` | write a JSON Schema of the events instead of TypeScript |
 | `--sql <sqlite\|postgres>` | also write a table per event type and its DDL |
 | `--chain <aptos\|sui>` | the chain to read (default `aptos`); see below |
 

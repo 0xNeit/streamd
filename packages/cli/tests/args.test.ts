@@ -1,7 +1,7 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { parseCommand, parseTime, UsageError } from "../src/args.js";
+import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { parseCommand, parseTime, TOKEN_ENV, UsageError } from "../src/args.js";
 import { parseKafkaUrl } from "../src/kafka.js";
-import type { AlertOptions, MonitorOptions, ServeOptions, StoreOptions, StoreRecordsOptions, ForwardOptions, TailOptions } from "../src/args.js";
+import type { AlertOptions, MonitorOptions, ServeOptions, StoreOptions, StoreRecordsOptions, StoreTablesOptions, ForwardOptions, TailOptions } from "../src/args.js";
 
 const ADDR = "0x1";
 const LONG_ADDR = `0x${"0".repeat(63)}1`;
@@ -488,6 +488,11 @@ describe("parseCommand codegen", () => {
       command: "codegen",
       options: { modules: [{ address: ADDR }], network: "mainnet", out: "events.ts", sql: "postgres", check: true },
     });
+    expect(parseCommand(["codegen", "--json-schema", "--check", "--out", "e.json", "0x1"])).toMatchObject({ options: { jsonSchema: true, check: true } });
+    expect(parseCommand(["codegen", "--chain", "sui", "--json-schema", "0x2::kiosk"])).toMatchObject({ options: { jsonSchema: true } });
+    for (const other of [["--validators"], ["--arbitraries"], ["--sql", "sqlite"]]) {
+      expect(() => parseCommand(["codegen", "--json-schema", ...other, "0x1"])).toThrow(`cannot be combined with ${other[0]}`);
+    }
     expect(() => parseCommand(["codegen", "--sql", "mysql", "0x1"])).toThrow("--sql must be sqlite or postgres: mysql");
     expect(() => parseCommand(["codegen", "--sql", "0x1"])).toThrow(UsageError);
   });
@@ -690,6 +695,39 @@ describe("parseCommand store --records", () => {
 
   it("still needs a database", () => {
     expect(() => parseCommand(["store", "--records", "swaps"])).toThrow(/store needs --db <file> or --postgres <url>/);
+  });
+});
+
+describe("parseCommand store --tables", () => {
+  function tables(...argv: string[]): StoreTablesOptions {
+    const parsed = parseCommand(["store", ...argv]);
+    if (parsed.command !== "store-tables") throw new Error("expected a store-tables command");
+    return parsed.options;
+  }
+
+  it("takes modules and whole addresses with the store and filter flags", () => {
+    expect(tables("--db", "e.db", "--tables", "0x1::coin", "--tables", "0x4")).toEqual({
+      network: "mainnet",
+      db: "e.db",
+      tables: [{ address: "0x1", module: "coin" }, { address: "0x4" }],
+    });
+    expect(
+      tables("--postgres", "postgres://h/db", "--tables", "0x1::coin", "--from-version", "5", "--poll-interval", "9", "--name", "c", "--where", "amount>1"),
+    ).toMatchObject({ postgres: "postgres://h/db", fromVersion: 5n, pollInterval: 9, name: "c", filter: {} });
+    expect(tables("--chain", "sui", "--db", "e.db", "--tables", "0x2::coin")).toMatchObject({ chain: "sui" });
+  });
+
+  it.each([
+    [[TYPE], /--tables takes no event types/],
+    [["--records", "transfers"], /--records cannot be combined with --tables/],
+    [["--account", ADDR], /--account cannot be combined with --tables/],
+    [["--resource", "0x1::a::B"], /--resource cannot be combined with --tables/],
+    [["--asset", "0xa"], /--asset cannot be combined with --tables/],
+    [["--decode", "amount"], /--decode has no effect on --tables/],
+    [["--tables", "0x1::a::B"], /expected <address> or <address>::<module>/],
+    [["--tables", ""], /./],
+  ] as [string[], RegExp][])("rejects %j", (argv, pattern) => {
+    expect(() => parseCommand(["store", "--db", "e.db", "--tables", "0x1::coin", ...argv])).toThrow(pattern);
   });
 });
 
@@ -2228,6 +2266,8 @@ describe("parseCommand serve", () => {
       maxTopics: 8,
       maxConnections: 50,
     });
+    expect(serve("--listen", "0.0.0.0:1", "--token-file", "t.json")).toMatchObject({ tokenFile: "t.json" });
+    expect(serve("--db", "topics.db").db).toBe("topics.db");
     expect(serve("--listen", "localhost:1").listen).toEqual({ host: "localhost", port: 1 });
     expect(serve("--listen", "[::1]:1").listen).toEqual({ host: "::1", port: 1 });
   });
@@ -2245,6 +2285,9 @@ describe("parseCommand serve", () => {
 
   it.each([
     [["serve", "--listen", "0.0.0.0:9000"], /serve needs --token/],
+    [["serve", "--db", ""], /--db must not be empty/],
+    [["serve", "--token-file", ""], /--token-file must not be empty/],
+    [["serve", "--db", "t.db", "--from-file", "x.jsonl"], /--db cannot be combined with --from-file/],
     [["serve", "--listen", "10.0.0.1:9000"], /serve needs --token/],
     [["serve", "--token", ""], /--token must not be empty/],
     [["serve", "--allow-origin", "https://app.example/"], /--allow-origin must be/],
@@ -2257,10 +2300,370 @@ describe("parseCommand serve", () => {
     [["serve", "--webhooks", "w.json", "--batch-size", "0"], /--batch-size must be an integer/],
   ])("rejects %j", (argv, message) => rejects(argv, message));
 
+  it("takes a file in place of a node", () => {
+    expect(serve("--from-file", "e.jsonl", "--listen", "9000", "--max-topics", "2")).toMatchObject({ fromFile: "e.jsonl", maxTopics: 2, listen: { port: 9000 } });
+  });
+
+  it.each([
+    [["--from-file", ""], /--from-file must not be empty/],
+    ...["--chain=sui", "--network=testnet", "--node-url=http://a", "--archive=default", "--api-key=k", "--stats"].map(
+      (flag) => [["--from-file", "e.jsonl", flag], new RegExp(`${flag.split("=")[0]} cannot be combined with --from-file`)] as [string[], RegExp],
+    ),
+    [["--from-file", "e.jsonl", "--webhooks", "w.json"], /--webhooks cannot be combined with --from-file/],
+  ] as [string[], RegExp][])("rejects serve %j", (argv, pattern) => rejects(["serve", ...argv], pattern));
+
   it("takes the webhook file and its delivery options", () => {
     expect(serve("--webhooks", "w.json").webhooks).toEqual({ file: "w.json" });
     expect(
       serve("--webhooks", "w.json", "--webhook-allow-private", "--retries", "0", "--timeout", "500", "--batch-size", "10").webhooks,
     ).toEqual({ file: "w.json", allowPrivateTargets: true, retries: 0, timeout: 500, batchSize: 10 });
+  });
+});
+
+describe("parseCommand proposals, stake-pools and multisig", () => {
+  const A = `0x${"a".repeat(64)}`;
+  const monitor = (...argv: string[]) => {
+    const parsed = parseCommand(argv);
+    if (parsed.command !== "monitor-state") throw new Error("expected a monitor-state command");
+    return parsed.options;
+  };
+
+  it("takes the start, the limit and the read flags", () => {
+    expect(monitor("proposals")).toEqual({ command: "proposals", network: "mainnet" });
+    expect(monitor("stake-pools", "--from-version", "0", "--limit", "3", "--node-url", "https://n.example/v1", "--api-key", "k", "--stats")).toEqual({
+      command: "stake-pools", network: "mainnet", fromVersion: 0n, limit: 3, nodeUrl: "https://n.example/v1", apiKey: "k", stats: true,
+    });
+    expect(monitor("multisig", "0xa", "--from-version", "9")).toEqual({
+      command: "multisig", network: "mainnet", address: `0x${"0".repeat(63)}a`, fromVersion: 9n,
+    });
+    expect(monitor("multisig", A)).toMatchObject({ address: A });
+  });
+
+  it.each([
+    [["multisig"], /multisig needs one account address/],
+    [["multisig", A, A], /multisig needs one account address/],
+    [["multisig", "alice.apt"], /Not a valid Aptos address/],
+    [["multisig", A, "--from-version", "0"], /--from-version must be at least 1 for multisig/],
+    [["proposals", "x"], /proposals takes no arguments: x/],
+    [["proposals", "--limit", "0"], /--limit must be an integer from 1/],
+    [["stake-pools", "--from-version=-5"], /--from-version must be a non-negative integer/],
+    [["stake-pools", "--chain", "sui"], /stake-pools is not available with --chain sui/],
+    [["proposals", "--pool", A], /Unknown option/],
+  ])("refuses %j", (argv, error) => {
+    expect(() => parseCommand(argv as string[])).toThrow(error);
+  });
+});
+
+describe("parseCommand provenance", () => {
+  const O = `0x${"7".repeat(64)}`;
+  const provenance = (...argv: string[]) => {
+    const parsed = parseCommand(["provenance", ...argv]);
+    if (parsed.command !== "provenance") throw new Error("expected a provenance command");
+    return parsed.options;
+  };
+
+  it("takes the object in long form, the walk flags, the indexer and the read flags", () => {
+    expect(provenance("0x7")).toEqual({ network: "mainnet", object: `0x${"0".repeat(63)}7` });
+    expect(provenance(O, "--from-version", "5", "--to-version", "head", "--order", "desc", "--limit", "2", "--indexer", "https://i.example/v1/graphql",
+      "--archive", "default", "--api-key", "k")).toEqual({
+      network: "mainnet", object: O, fromVersion: 5n, toVersion: "head", order: "desc", limit: 2,
+      indexer: "https://i.example/v1/graphql", archive: "default", apiKey: "k",
+    });
+    expect(provenance(O, "--cursor-file", "c.json", "--poll-interval", "100")).toEqual({
+      network: "mainnet", object: O, cursorFile: "c.json", pollInterval: 100,
+    });
+  });
+
+  it.each([
+    [["provenance"], /provenance needs one object address/],
+    [["provenance", O, O], /provenance needs one object address/],
+    [["provenance", "alice.apt"], /Not a valid Aptos address/],
+    [["provenance", O, "--to-version", "9"], /--to-version needs --from-version or --from-time/],
+    [["provenance", O, "--indexer", "ftp://x"], /--indexer must be an http or https URL/],
+    [["provenance", O, "--chain", "sui"], /provenance is not available with --chain sui/],
+  ])("refuses %j", (argv, error) => {
+    expect(() => parseCommand(argv as string[])).toThrow(error);
+  });
+});
+
+describe("parseCommand --replay", () => {
+  const T = "0x1::transaction_fee::FeeStatement";
+  const H = `0x${"ab".repeat(32)}`;
+
+  it("sets replay on query, tail, transfers and tx", () => {
+    for (const argv of [["query", "--from-version", "1", T], ["tail", T], ["transfers"], ["tx", H]]) {
+      const parsed = parseCommand([...argv, "--replay", "rec.json"]);
+      expect((parsed as { options: { replay?: string } }).options.replay).toBe("rec.json");
+    }
+  });
+
+  it.each([
+    [["query", "--from-version", "1", T, "--replay", ""], /--replay must not be empty/],
+    [["query", "--from-version", "1", T, "--replay", "r", "--node-url", "https://n.example/v1"], /--node-url cannot be combined with --replay/],
+    [["query", "--from-version", "1", T, "--replay", "r", "--archive", "default"], /--archive cannot be combined with --replay/],
+    [["query", "--from-version", "1", T, "--replay", "r", "--cache", "c.db"], /--cache cannot be combined with --replay/],
+    [["tail", T, "--replay", "r", "--stats"], /--stats cannot be combined with --replay/],
+    [["transfers", "--replay", "r", "--chain", "sui"], /--replay reads Aptos recordings only/],
+    [["forward", T, "--to", "https://h.example", "--replay", "r"], /Unknown option '--replay'/],
+  ])("refuses %j", (argv, error) => {
+    expect(() => parseCommand(argv as string[])).toThrow(error);
+  });
+});
+
+describe("parseCommand conformance", () => {
+  const options = (...argv: string[]) => {
+    const parsed = parseCommand(["conformance", ...argv]);
+    if (parsed.command !== "conformance") throw new Error("expected a conformance command");
+    return parsed.options;
+  };
+
+  it("checks a node by default, or a gateway with its token", () => {
+    expect(options("--from-version", "5", "--limit", "10", "--max-pages", "2", TYPE)).toMatchObject({
+      network: "mainnet", fromVersion: 5n, limit: 10, maxPages: 2, descriptor: { kind: "module" },
+    });
+    expect(options("--gateway", "http://127.0.0.1:8787", "--token", "t", TYPE)).toMatchObject({ gateway: "http://127.0.0.1:8787", token: "t" });
+  });
+
+  it("keeps a node's API key out of a gateway check", () => {
+    const saved = process.env.APTOS_API_KEY;
+    process.env.APTOS_API_KEY = "node-key";
+    try {
+      expect(options("--gateway", "http://h", TYPE).apiKey).toBeUndefined();
+      expect(options(TYPE).apiKey).toBe("node-key");
+    } finally {
+      if (saved === undefined) delete process.env.APTOS_API_KEY;
+      else process.env.APTOS_API_KEY = saved;
+    }
+  });
+
+  it.each([
+    [[], /event/],
+    [["--token", "t", TYPE], /needs --gateway/],
+    [["--gateway", "ftp://user:secret@h", TYPE], /--gateway must be an http or https URL$/],
+    [["--gateway", "http://h", "--token", "", TYPE], /--token must not be empty/],
+    [["--gateway", "http://h", "--node-url", "http://n", TYPE], /--node-url cannot be combined with --gateway/],
+    [["--gateway", "http://h", "--api-key", "k", TYPE], /--api-key cannot be combined with --gateway/],
+    [["--node-url", "http://a", "--node-url", "http://b", TYPE], /reads one node/],
+  ] as [string[], RegExp][])("rejects %j", (argv, pattern) => {
+    expect(() => parseCommand(["conformance", ...argv])).toThrow(pattern);
+  });
+});
+
+describe("parseCommand forward --replay-speed", () => {
+  const forward = (...argv: string[]) => {
+    const parsed = parseCommand(["forward", "--to", "http://h", ...argv]);
+    if (parsed.command !== "forward") throw new Error("expected a forward command");
+    return parsed.options;
+  };
+  const range = ["--from-version", "1", "--to-version", "9"];
+
+  it("takes a positive number over a closed range", () => {
+    expect(forward(...range, "--replay-speed", "0.5", TYPE).replaySpeed).toBe(0.5);
+    expect(forward(...range, TYPE).replaySpeed).toBeUndefined();
+  });
+
+  it.each(["0", "0.0", "-1", "fast", "1e3", "Infinity", "", "9".repeat(400)])("rejects a speed of %j", (speed) => {
+    expect(() => forward(...range, `--replay-speed=${speed}`, TYPE)).toThrow(/--replay-speed must be a positive number/);
+  });
+
+  it("needs an end, and events that carry a time", () => {
+    expect(() => forward("--from-version", "1", "--replay-speed", "2", TYPE)).toThrow(/needs --to-version/);
+    expect(() => forward(...range, "--replay-speed", "2", "--account", "0x1", "--handle", "0x1::block::BlockResource", "--field", "new_block_events")).toThrow(/carry no time/);
+  });
+});
+
+describe("parseCommand --with-names", () => {
+  const range = ["--from-version", "1"];
+  const calls: Record<string, string[]> = {
+    tail: [TYPE],
+    query: [...range, TYPE],
+    watch: ["0x1"],
+    transfers: [],
+  };
+  const parse = (command: string, ...extra: string[]) => (parseCommand([command, "--with-names", ...extra, ...calls[command]!]) as { options: { withNames?: true } }).options;
+
+  it.each(Object.keys(calls))("is taken by %s on Aptos mainnet and Sui, and off by default", (command) => {
+    expect(parse(command).withNames).toBe(true);
+    expect((parseCommand([command, ...calls[command]!]) as { options: { withNames?: true } }).options.withNames).toBeUndefined();
+    if (command !== "tail" && command !== "query") expect(parse(command, "--chain", "sui").withNames).toBe(true);
+  });
+
+  it.each(Object.keys(calls))("is refused by %s on a network with no names", (command) => {
+    expect(() => parse(command, "--network", "testnet")).toThrow(/--with-names needs Aptos names, which --network testnet does not serve/);
+  });
+
+  it("is refused with --replay, and by commands that print no sender name", () => {
+    expect(() => parse("query", "--replay", "r.json")).toThrow(/--with-names cannot be combined with --replay/);
+    expect(() => parseCommand(["forward", "--to", "http://h", "--with-names", TYPE])).toThrow();
+  });
+});
+
+describe("parseCommand --view", () => {
+  const calls: Record<string, string[]> = { tail: [TYPE], query: ["--from-version", "1", TYPE], watch: ["0x1"], transfers: [] };
+  const view = (command: string, ...extra: string[]) => (parseCommand([command, ...extra, ...calls[command]!]) as { options: { view?: unknown } }).options.view;
+
+  it.each(Object.keys(calls))("is taken by %s, off by default, and refused on Sui", (command) => {
+    expect(view(command)).toBeUndefined();
+    expect(view(command, "--view", "0x1::coin::balance", "--type-arg", "0x1::aptos_coin::AptosCoin", "--arg", "sender", "--arg", "u8:3")).toEqual({
+      function: "0x1::coin::balance",
+      typeArguments: ["0x1::aptos_coin::AptosCoin"],
+      args: [{ from: "sender" }, { from: "literal", value: 3 }],
+    });
+    expect(() => view(command, "--view", "0x1::coin::balance", "--chain", "sui")).toThrow(/--view is not available with --chain sui|--chain sui/);
+  });
+
+  it("needs --view for its arguments, and is not a flag of forward", () => {
+    expect(() => view("tail", "--arg", "sender")).toThrow(/--arg needs --view/);
+    expect(() => view("tail", "--type-arg", "u8")).toThrow(/--type-arg needs --view/);
+    expect(() => view("tail", "--view", "coin::balance")).toThrow(/--view must be/);
+    expect(() => parseCommand(["forward", "--to", "http://h", "--view", "0x1::a::b", TYPE])).toThrow();
+  });
+});
+
+describe("parseCommand alert --dry-run", () => {
+  const dry = (...argv: string[]) => parseCommand(["alert", "--rules", "r.json", "--dry-run", ...argv]);
+
+  it("reads a range, to the head by default", () => {
+    expect(dry("--from-version", "5")).toEqual({ command: "backtest", options: { network: "mainnet", rules: "r.json", fromVersion: 5n, toVersion: "head" } });
+    expect(dry("--from-version", "5", "--to-version", "9")).toMatchObject({ options: { toVersion: 9n } });
+    expect(dry("--from-time", "1h", "--to-version", "head")).toMatchObject({ options: { fromTime: expect.any(BigInt), toVersion: "head" } });
+  });
+
+  it("needs a start, and a range that is not backwards", () => {
+    expect(() => dry()).toThrow(/--dry-run needs --from-version or --from-time/);
+    expect(() => dry("--from-version", "5", "--to-version", "4")).toThrow(/must not be below/);
+  });
+
+  it.each([["--to", "http://h/?t=s3cret"], ["--cursor-file", "c"], ["--retries", "1"], ["--timeout", "1"], ["--header", "a: b"], ["--secret", "s3cret"], ["--poll-interval", "1"]])(
+    "refuses %s without printing its value",
+    (flag, value) => {
+      expect(() => dry("--from-version", "5", flag, value)).toThrow(`${flag} cannot be combined with --dry-run, which sends and saves nothing`);
+    },
+  );
+
+  it("refuses --to-version on a live run", () => {
+    expect(() => parseCommand(["alert", "--rules", "r.json", "--to", "http://h", "--to-version", "9"])).toThrow(/--to-version needs --dry-run/);
+  });
+});
+
+describe("parseCommand --by-transaction", () => {
+  const OTHER = "0x1::fungible_asset::Withdraw";
+  const read = (...argv: string[]) => (parseCommand(argv) as { options: { byTransaction?: unknown; limit?: number } }).options;
+  const module = (type: string) => ({ kind: "module", eventType: [type] });
+
+  it.each([[["tail"]], [["query", "--from-version", "1"]]])("groups %j's own descriptor, and each one after --and", (command: string[]) => {
+    expect(read(...command, TYPE).byTransaction).toBeUndefined();
+    expect(read(...command, "--by-transaction", TYPE).byTransaction).toEqual([module(TYPE)]);
+    expect(read(...command, "--by-transaction", "--limit", "2", TYPE, "--and", OTHER, "--and", "--account", "0x1", "--creation-number", "2")).toMatchObject({
+      limit: 2,
+      byTransaction: [module(TYPE), module(OTHER), { kind: "handle", creationNumber: 2n }],
+    });
+  });
+
+  it("refuses what cannot work", () => {
+    expect(() => read("tail", TYPE, "--and", OTHER)).toThrow(/--and needs --by-transaction/);
+    expect(() => read("tail", "--by-transaction", TYPE, "--and")).toThrow(/tail --and needs at least one event type/);
+    expect(() => read("tail", "--by-transaction", TYPE, "--and", OTHER, "--limit", "5")).toThrow(/--limit/);
+    expect(() => read("tail", "--by-transaction", "--format", "pretty", TYPE)).toThrow(/--format pretty cannot be combined/);
+    expect(() => read("tail", "--by-transaction", "--cursor-file", "c", TYPE, "--and", OTHER)).toThrow(/--cursor-file cannot be combined with --and/);
+    expect(() => read("tail", "--by-transaction", "--chain", "sui", TYPE, "--and", "--account", "0x1", "--resource", "0x1::a::B")).toThrow(/--resource is not available with --chain sui/);
+    expect(read("tail", "--by-transaction", "--cursor-file", "c", TYPE).byTransaction).toHaveLength(1);
+  });
+});
+
+describe("parseCommand count", () => {
+  const range = ["--from-version", "5"];
+  const read = (...argv: string[]) => parseCommand(["count", ...argv]);
+
+  it("reads a range to the head, with a sum and a group", () => {
+    const base = { network: "mainnet", descriptor: { kind: "module", eventType: [TYPE] }, fromVersion: 5n, toVersion: "head" };
+    expect(read(...range, TYPE)).toEqual({ command: "count", options: base } as never);
+    expect(read(...range, "--to-version", "9", "--sum", "a.b", "--group-by", "store", "--where", "a>1", TYPE)).toMatchObject({
+      options: { toVersion: 9n, sum: "a.b", groupBy: "store", filter: { where: [{}] } },
+    });
+    expect(read("--chain", "sui", ...range, "0x2::a::B")).toMatchObject({ options: { chain: "sui" } });
+  });
+
+  it("refuses a missing start, a backwards range, an empty path and flags it does not take", () => {
+    expect(() => read(TYPE)).toThrow(/count needs --from-version or --from-time/);
+    expect(() => read(...range, "--to-version", "4", TYPE)).toThrow(/must not be below/);
+    expect(() => read(...range, "--sum", "", TYPE)).toThrow(/--sum must be a dotted path/);
+    expect(() => read(...range, "--group-by", "a..b", TYPE)).toThrow(/--group-by must be a dotted path/);
+    expect(() => read(...range)).toThrow(/count needs at least one event type/);
+    expect(() => read(...range, "--limit", "1", TYPE)).toThrow(/--limit/);
+  });
+});
+
+describe("parseCommand --gateway", () => {
+  const URL_ = "http://127.0.0.1:8787";
+  const commands: string[][] = [["tail", TYPE], ["query", "--from-version", "1", TYPE], ["forward", "--to", "http://h", TYPE], ["store", "--db", "e.db", TYPE], ["watch", "0x1"]];
+  const optionsOf = (argv: string[]) => (parseCommand(argv) as unknown as { options: Record<string, unknown> }).options;
+  const [before, key] = [process.env[TOKEN_ENV], process.env.APTOS_API_KEY];
+  afterEach(() => {
+    for (const [name, value] of [[TOKEN_ENV, before], ["APTOS_API_KEY", key]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  it("reads through it on every command, durable where the position is saved", () => {
+    process.env[TOKEN_ENV] = "from-env";
+    process.env.APTOS_API_KEY = "node-key";
+    for (const command of commands) {
+      const options = optionsOf([...command, "--gateway", URL_]);
+      expect(options).toMatchObject({ gateway: URL_, token: "from-env" });
+      expect(options).not.toHaveProperty("apiKey");
+      expect(options.durable).toBe(command[0] === "forward" || command[0] === "store" ? true : undefined);
+      expect(optionsOf([...command, "--gateway", URL_, "--token", "t"])).toMatchObject({ token: "t" });
+    }
+    for (const command of [commands[0]!, commands[4]!]) expect(optionsOf([...command, "--gateway", URL_, "--cursor-file", "c"]).durable).toBe(true);
+    expect(optionsOf(["tail", "--chain", "sui", "--gateway", URL_, "0x2::a::B"])).toMatchObject({ chain: "sui", gateway: URL_ });
+  });
+
+  it("leaves the shared topic where it could not follow one whole", () => {
+    expect(() => parseCommand(["tail", "--gateway", URL_, "--by-transaction", TYPE, "--and", "0x1::coin::CoinWithdraw"])).toThrow(/--and cannot be combined with --gateway on tail/);
+    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE]).durable).toBe(true);
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10001", TYPE]).durable).toBe(true);
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10000", TYPE]).durable).toBeUndefined();
+  });
+
+  it("refuses a URL, token or page size that could only fail later", () => {
+    expect(() => parseCommand(["tail", "--gateway", `${URL_}/?access_token=abc`, TYPE])).toThrow(/query or fragment/);
+    expect(() => parseCommand(["tail", "--gateway", `${URL_}?`, TYPE])).toThrow(/query or fragment/);
+    expect(optionsOf(["tail", "--gateway", URL_, "--token", "two words", TYPE]).token).toBe("two words");
+    for (const token of ["SEC\nRET", "s\u00e9cret"]) {
+      expect(() => parseCommand(["tail", "--gateway", URL_, "--token", token, TYPE])).toThrow(/^the gateway token must be printable ASCII$/);
+    }
+    expect(() => parseCommand([...commands[2]!, "--gateway", URL_, "--batch-size", "1001"])).toThrow(/at most 1000/);
+    expect(optionsOf([...commands[2]!, "--gateway", URL_, "--batch-size", "1000"]).batchSize).toBe(1000);
+  });
+
+  it("refuses what only a node serves, and never prints the URL or token", () => {
+    const refused = [["--network", "testnet"], ["--node-url", "http://n"], ["--api-key", "k"], ["--archive", "http://a"], ["--stats"], ["--from-time", "1h"]];
+    for (const command of commands) {
+      for (const flags of refused) {
+        const argv = command[0] === "query" && flags[0] === "--from-time" ? ["query", TYPE] : command;
+        // store has no --from-time of its own.
+        if (command[0] === "store" && flags[0] === "--from-time") continue;
+        expect(() => parseCommand([...argv, "--gateway", URL_, ...flags])).toThrow(`${flags[0]} cannot be combined with --gateway`);
+      }
+      expect(() => parseCommand([...command, "--token", "t0ken"])).toThrow(command[0] === "store" ? "--token needs --records" : "--token is a gateway's, so it needs --gateway");
+      const secret = (() => { try { parseCommand([...command, "--gateway", "http://user:s3cret@h"]); } catch (err) { return String(err); } })();
+      expect(secret).toMatch(/must not carry credentials/);
+      expect(secret).not.toContain("s3cret");
+      expect(() => parseCommand([...command, "--gateway", URL_, "--token", ""])).toThrow("--token must not be empty");
+    }
+    for (const flags of [["--with-names"], ["--view", "0x1::a::b"], ["--replay", "f"]]) {
+      expect(() => parseCommand(["tail", TYPE, "--gateway", URL_, ...flags])).toThrow(`${flags[0]} cannot be combined with --gateway`);
+    }
+    expect(() => parseCommand(["query", "--from-version", "1", TYPE, "--gateway", URL_, "--cache", "f"])).toThrow("--cache cannot be combined with --gateway");
+    expect(() => parseCommand(["store", "--db", "e.db", "--gateway", URL_, "--records", "transfers"])).toThrow("--records cannot be combined with --gateway");
+    expect(() => parseCommand(["store", "--db", "e.db", "--gateway", URL_, "--tables", "0x1"])).toThrow("--tables cannot be combined with --gateway");
+    try {
+      parseCommand(["tail", TYPE, "--gateway", "ftp://user:s3cret@h", "--token", "t0ken"]);
+      throw new Error("expected a refusal");
+    } catch (err) {
+      expect((err as Error).message).toBe("--gateway must be an http or https URL");
+    }
   });
 });

@@ -126,6 +126,26 @@ describe("SSE streams", () => {
     await expect(response.text()).rejects.toThrow();
   });
 
+  it("feeds a resuming client a backlog many times maxQueuedBytes, then follows live", async () => {
+    const adapter = new CountingAdapter();
+    const gateway = setup({ maxQueuedBytes: 2000, keepAlive: 1 }, adapter);
+    const holding = reader(await call(gateway, new Request(eventsUrl())));
+    await waitFor(() => holding.text.startsWith("id: "));
+    const start = /^id: (\S+)/.exec(holding.text)![1]!;
+    adapter.push(...Array.from({ length: 900 }, (_, i) => ev(i + 1)));
+    await waitFor(() => gateway.status().topics[0]?.buffered === 900);
+    const response = await call(gateway, new Request(eventsUrl(PINGS, `&lastEventId=${start}`)));
+    // Nothing reads yet: the stream waits rather than being dropped, even as events arrive.
+    adapter.push(ev(901));
+    await waitFor(() => gateway.status().topics[0]?.buffered === 901);
+    await Bun.sleep(20);
+    const stream = reader(response);
+    await waitFor(() => stream.frames().length === 901);
+    adapter.push(ev(902));
+    await waitFor(() => stream.frames().length === 902);
+    expect(stream.frames().map((f) => Number(f.version))).toEqual(Array.from({ length: 902 }, (_, i) => i + 1));
+  });
+
   it("sends keepalive comments", async () => {
     const gateway = setup({ keepAlive: 10 });
     const stream = reader(await call(gateway, new Request(eventsUrl())));
@@ -277,5 +297,68 @@ describe("metrics", () => {
     const samples = await scrape(gateway);
     expect(samples.get('streamd_gateway_adapter_requests_total{source="node",node="0",method="fetchEvents"}')).toBeGreaterThan(0);
     expect(gateway.metrics()).toContain("# TYPE streamd_gateway_adapter_requests_total counter");
+  });
+});
+
+describe("scoped tokens", () => {
+  const tokens = [
+    { name: "page", token: "s-token", scopes: ["streams"] as const },
+    { name: "reader", token: "f-token", scopes: ["fetch"] as const },
+    { name: "ops", token: "w-token", scopes: ["webhooks", "fetch"] as const },
+  ];
+  const routes: [string, string, string | undefined][] = [
+    ["GET", eventsUrl(), "streams"],
+    ["GET", eventsUrl().replace("/v1/events", "/v1/ws"), "streams"],
+    ["POST", "http://localhost/v1/fetch", "fetch"],
+    ["POST", "http://localhost/v1/head", "fetch"],
+    ["POST", "http://localhost/v1/earliest", "fetch"],
+    ["GET", "http://localhost/v1/webhooks", "webhooks"],
+    ["POST", "http://localhost/v1/webhooks/0123456789abcdef/rotate", "webhooks"],
+    ["GET", "http://localhost/v1/status", undefined],
+    ["GET", "http://localhost/metrics", undefined],
+    ["GET", "http://localhost/v1/webhooksx", undefined],
+  ];
+
+  it("opens each route to the full token and the tokens with its scope only", async () => {
+    const gateway = setup({ token: "full", tokens });
+    const status = async (method: string, url: string, token?: string) =>
+      (await call(gateway, new Request(url, { method, headers: token === undefined ? {} : { authorization: `Bearer ${token}` } }))).status;
+    for (const [method, url, scope] of routes) {
+      for (const refused of [undefined, "", "other", "s-toke", "s-token2"]) expect(await status(method, url, refused)).toBe(401);
+      expect([401, 403]).not.toContain(await status(method, url, "full"));
+      for (const { token, scopes } of tokens) {
+        const allowed = scope !== undefined && (scopes as readonly string[]).includes(scope);
+        const got = await status(method, url, token);
+        if (allowed) expect([401, 403]).not.toContain(got);
+        else expect(got).toBe(403);
+      }
+    }
+    expect((await call(gateway, new Request(`${eventsUrl()}&access_token=s-token`))).status).toBe(200);
+  });
+
+  it("asks for a token once any is set, even on loopback, and refuses bad ones without showing them", async () => {
+    const gateway = setup({ tokens });
+    expect((await call(gateway, new Request(eventsUrl()))).status).toBe(401);
+    expect((await call(gateway, new Request("http://localhost/v1/status", { headers: { authorization: "Bearer s-token" } }))).status).toBe(403);
+    const bad: [GatewayOptions["tokens"], string][] = [
+      [[{ name: "a", token: "", scopes: ["streams"] }], 'token "a" must not be empty'],
+      [[{ name: "a", token: "hidden", scopes: [] }], 'token "a" needs scopes'],
+      [[{ name: "a", token: "hidden", scopes: ["all" as "fetch"] }], 'token "a" needs scopes'],
+      [[tokens[0]!, { name: "b", token: "s-token", scopes: ["fetch"] }], 'token "b" is given twice'],
+    ];
+    for (const [value, message] of bad) {
+      let error: unknown;
+      try {
+        setup({ tokens: value });
+      } catch (err) {
+        error = err;
+      }
+      expect(String(error)).toContain(message);
+      expect(String(error)).not.toMatch(/hidden|s-token/);
+    }
+    expect(() => setup({ tokens: [] })).toThrow("tokens must not be empty");
+    expect(() => setup({ token: "" })).toThrow("token must not be empty");
+    // Webhooks start delivering as they load, so a refusal must come before their file is read.
+    expect(() => setup({ tokens: [], webhooks: { file: "/nonexistent/dir/w.json" } })).toThrow("tokens must not be empty");
   });
 });

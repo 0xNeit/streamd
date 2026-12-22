@@ -27,7 +27,12 @@ export async function localnetPorts(basePort?: number): Promise<LocalnetPorts> {
       throw new StreamdError(`basePort must be an integer from 1024 to ${65536 - PORT_NAMES.length}, got ${String(basePort)}`);
     }
   }
-  const bound = await Promise.allSettled(PORT_NAMES.map((_, i) => listen(basePort === undefined ? 0 : basePort + i)));
+  return portMap(await freePorts(PORT_NAMES.length, basePort));
+}
+
+/** `count` loopback ports free a moment ago: consecutive from `basePort`, or the OS's pick. */
+export async function freePorts(count: number, basePort?: number): Promise<number[]> {
+  const bound = await Promise.allSettled(Array.from({ length: count }, (_, i) => listen(basePort === undefined ? 0 : basePort + i)));
   const servers = bound.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
   const ports = servers.map((server) => (server.address() as { port: number }).port);
   await Promise.all(servers.map((server) => new Promise((done) => server.close(done))));
@@ -35,7 +40,7 @@ export async function localnetPorts(basePort?: number): Promise<LocalnetPorts> {
   if (failed !== undefined) {
     throw new StreamdError(`A localnet port is not free: ${(failed.reason as Error).message}`, failed.reason);
   }
-  return portMap(ports);
+  return ports;
 }
 
 function portMap(ports: number[]): LocalnetPorts {

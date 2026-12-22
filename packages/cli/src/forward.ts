@@ -1,5 +1,5 @@
-import { deliver, descriptorKey, serializeEvent, webhookSink } from "@streamd/core";
-import type { DeliverySink as Sink, StreamdClient, Subscription } from "@streamd/core";
+import { deliver, descriptorKey, serializeEvent, sleep, webhookSink } from "@streamd/core";
+import type { DeliverySink as Sink, StreamdClient, StreamdEvent, Subscription } from "@streamd/core";
 import type { ForwardOptions } from "./args.js";
 import { readCursor, writeCursor } from "./cursor-file.js";
 import { filterPredicate } from "./filter.js";
@@ -29,6 +29,36 @@ export interface ForwardIO {
 // Delivery lives in core so the gateway's webhooks share it; these are the names the CLI's sinks use.
 export type { DeliveryAttempt as Attempt, DeliverySink as Sink } from "@streamd/core";
 export { deliver, webhookSink } from "@streamd/core";
+
+/** Events per page for a paced replay, whose pages must be read faster than they are played. */
+const REPLAY_PAGE = 1000;
+/** The longest a timer can wait. */
+const MAX_WAIT = 2_147_483_647;
+
+/** `events` cut into deliveries of at most `size`, and with `byTime` of one event time each. */
+function* batches(events: StreamdEvent[], size: number, byTime: boolean): Generator<StreamdEvent[]> {
+  for (let start = 0, end = 0; start < events.length; start = end) {
+    const time = events[start]!.timestamp;
+    end = start + 1;
+    while (end < events.length && end - start < size && (!byTime || events[end]!.timestamp === time)) end++;
+    yield events.slice(start, end);
+  }
+}
+
+/**
+ * Waits before each delivery until chain time over `speed` has passed since
+ * the first one, so time spent fetching or sending is caught up rather than
+ * added. An event without a time waits for nothing; an abort ends the wait.
+ */
+function pacer(speed: number, signal: AbortSignal): (event: StreamdEvent) => Promise<void> {
+  let first: { stamp: bigint; at: number } | undefined;
+  return async ({ timestamp: stamp }) => {
+    if (stamp === undefined) return;
+    first ??= { stamp, at: Date.now() };
+    const ms = Number(stamp - first.stamp) / 1000 / speed - (Date.now() - first.at);
+    if (ms > 0) await sleep(Math.min(ms, MAX_WAIT), signal).catch(() => {});
+  };
+}
 
 /**
  * Follows `options.descriptor`, delivering each batch to the webhook, the
@@ -121,7 +151,9 @@ export async function runForward(options: ForwardOptions, io: ForwardIO): Promis
     const onAbort = () => finish(0);
     io.signal.addEventListener("abort", onAbort, { once: true });
 
-    const { fromVersion, fromTime, pollInterval, batchSize, filter, decode } = options;
+    const { fromVersion, fromTime, pollInterval, batchSize, filter, decode, replaySpeed } = options;
+    const pageSize = batchSize ?? (replaySpeed === undefined ? undefined : REPLAY_PAGE);
+    const pace = replaySpeed === undefined ? undefined : pacer(replaySpeed, io.signal);
     sub = io.client.onBatch(
       options.descriptor,
       async (all) => {
@@ -130,9 +162,10 @@ export async function runForward(options: ForwardOptions, io: ForwardIO): Promis
         const size = batchSize ?? events.length;
         let delivered = true;
         try {
-          for (let i = 0; delivered && i < events.length; i += size) {
-            const chunk = events.slice(i, i + size);
-            delivered = await deliver(`[${chunk.map(serializeEvent).join(",")}]`, sink, options.retries, io);
+          for (const chunk of batches(events, size, pace !== undefined)) {
+            await pace?.(chunk[0]!);
+            delivered = !io.signal.aborted && await deliver(`[${chunk.map(serializeEvent).join(",")}]`, sink, options.retries, io);
+            if (!delivered) break;
           }
         } catch (err) {
           delivered = false;
@@ -157,7 +190,7 @@ export async function runForward(options: ForwardOptions, io: ForwardIO): Promis
         ...(fromVersion !== undefined && { fromVersion }),
         ...(fromTime !== undefined && { fromTime }),
         ...(pollInterval !== undefined && { pollInterval }),
-        ...(batchSize !== undefined && { batchSize }),
+        ...(pageSize !== undefined && { batchSize: pageSize }),
         ...(decode !== undefined && { decode }),
         ...(filter !== undefined && { where: filterPredicate(filter) }),
         ...(toVersion !== undefined && { onCaughtUp: () => finish(0) }),

@@ -1,14 +1,18 @@
+import { readFileSync } from "node:fs";
 import { redactSecrets } from "@streamd/core";
 import type { EventAdapter, PrometheusSource, StreamdClient } from "@streamd/core";
 import { createGateway } from "@streamd/gateway";
-import type { Gateway } from "@streamd/gateway";
+import type { Gateway, GatewayOptions } from "@streamd/gateway";
 import type { ServeOptions } from "./args.js";
+import { parseTokens } from "./tokens.js";
 import { message } from "./format.js";
 
 export interface ServeDeps {
   client: StreamdClient;
   /** What the gateway's history reads go to. */
   adapter: EventAdapter;
+  /** The open `--db` file and the source it is kept under. */
+  history?: GatewayOptions["history"];
   /** Request counts per source, for `/metrics`. */
   metrics?: () => readonly PrometheusSource[];
   error(message: string): void;
@@ -25,17 +29,28 @@ export async function runServe(options: ServeOptions, deps: ServeDeps): Promise<
     deps.error("streamd: serve needs Bun, for its WebSocket server: run it with bun x streamd serve");
     return 1;
   }
+  let tokens: GatewayOptions["tokens"];
+  if (options.tokenFile !== undefined) {
+    try {
+      tokens = parseTokens(readFileSync(options.tokenFile, "utf8"));
+    } catch (err) {
+      deps.error(`streamd: cannot use ${options.tokenFile}: ${message(err)}`);
+      return 1;
+    }
+  }
   let gateway: Gateway;
   try {
     gateway = createGateway({
       client: deps.client,
       adapter: deps.adapter,
       token: options.token,
+      ...(tokens !== undefined && { tokens }),
       allowOrigins: options.allowOrigins,
       maxTopics: options.maxTopics,
       maxConnections: options.maxConnections,
       pollInterval: options.pollInterval,
       metrics: deps.metrics,
+      ...(deps.history !== undefined && { history: deps.history }),
       onError: (err, descriptor) => {
         deps.error(`streamd: ${JSON.stringify(descriptor, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v))}: ${redactSecrets(message(err))}`);
       },

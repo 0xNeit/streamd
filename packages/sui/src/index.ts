@@ -1,5 +1,6 @@
 export { SuiAdapter } from "./adapter.js";
-export type { SuiAdapterOptions, SuiGasUsage, SuiLedgerClient, SuiTransactionDetails, SuiTransactionSimulation, TransferPage } from "./adapter.js";
+export type { SuiActivity, SuiActivityFilter, SuiActivityListenerOptions, SuiActivityOptions, SuiBalanceDelta } from "./activity.js";
+export type { SuiAccountPage, SuiAccountTransaction, SuiAdapterOptions, SuiGasUsage, SuiLedgerClient, SuiTransactionDetails, SuiTransactionSimulation, TransferPage } from "./adapter.js";
 export type { SuiAccountBalanceChange, SuiExplainOptions, SuiTransactionExplanation } from "./explain.js";
 export type { SuiTransferFilter, SuiTransferListenerOptions, SuiTransferOptions } from "./transfers.js";
 export { formatAmount } from "@streamd/core";

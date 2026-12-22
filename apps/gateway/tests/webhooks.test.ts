@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryAdapter, StreamdClient, StreamdError, WEBHOOK_SIGNATURE_HEADER, parseEvent, verifyWebhook } from "@streamd/core";
@@ -106,6 +106,82 @@ describe("Webhooks", () => {
     expect(toJson(webhooks.list())).not.toContain(created.secret);
     expect(toJson(webhooks.get(created.id))).not.toContain(created.secret);
     expect(webhooks.list()).toEqual([expect.objectContaining({ id: created.id, status: "active", url: target.url })]);
+  });
+
+  it("signs with the old secret through the grace period, then the new one, across a restart", async () => {
+    const signedWith: string[] = [];
+    const known: Record<string, string> = {};
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const body = await request.text();
+        for (const [name, secret] of Object.entries(known)) {
+          if (await verifyWebhook(body, request.headers.get(WEBHOOK_SIGNATURE_HEADER), secret)) signedWith.push(name);
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+    cleanup.push(() => server.stop(true));
+    const adapter = new MemoryAdapter();
+    const first = setup({}, adapter);
+    const created = await first.webhooks.create({ url: `http://127.0.0.1:${server.port}/`, descriptor: PINGS });
+    known.old = created.secret;
+    const rotated = first.webhooks.rotate(created.id)!;
+    known.next = rotated.secret;
+    expect(rotated.secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(rotated.secret).not.toBe(created.secret);
+    const wait = Date.parse(rotated.secretChangesAt!) - Date.now();
+    expect(wait).toBeGreaterThan(86_390_000);
+    expect(wait).toBeLessThanOrEqual(86_400_000);
+    for (const secret of Object.values(known)) expect(toJson(first.webhooks.list())).not.toContain(secret);
+    adapter.push(ev(1));
+    await waitFor(() => signedWith.length === 1);
+    first.webhooks.close();
+
+    // The file as it stands once the grace period is over.
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.webhooks[0]).toMatchObject({ secret: known.old, nextSecret: known.next });
+    saved.webhooks[0].secretChangesAt = new Date(Date.now() - 1000).toISOString();
+    writeFileSync(file, JSON.stringify(saved));
+    const second = setup({}, adapter);
+    adapter.push(ev(2));
+    await waitFor(() => signedWith.length === 2);
+    expect(signedWith).toEqual(["old", "next"]);
+    expect(second.webhooks.get(created.id)).not.toHaveProperty("secretChangesAt");
+
+    const now = second.webhooks.rotate(created.id, { graceSeconds: 0 })!;
+    expect(now).not.toHaveProperty("secretChangesAt");
+    known.now = now.secret;
+    adapter.push(ev(3));
+    await waitFor(() => signedWith.length === 3);
+    expect(signedWith[2]).toBe("now");
+    second.webhooks.close();
+    expect(readFileSync(file, "utf8")).not.toContain(known.old);
+  });
+
+  it("replaces a pending secret when rotated again, and refuses a bad grace period", async () => {
+    const { webhooks } = setup();
+    const created = await register(webhooks, receiver());
+    const first = webhooks.rotate(created.id)!;
+    const second = webhooks.rotate(created.id, { graceSeconds: 60 })!;
+    const [saved] = JSON.parse(readFileSync(file, "utf8")).webhooks;
+    expect(saved).toMatchObject({ secret: created.secret, nextSecret: second.secret, secretChangesAt: second.secretChangesAt });
+    expect(JSON.stringify(saved)).not.toContain(first.secret);
+    for (const body of [{ graceSeconds: -1 }, { graceSeconds: 1.5 }, { graceSeconds: "0" }, { graceSeconds: 2_592_001 }, { graceSeconds: null }, { grace: 0 }, []]) {
+      expect(() => webhooks.rotate(created.id, body)).toThrow(StreamdError);
+    }
+    expect(webhooks.rotate("0123456789abcdef")).toBeUndefined();
+  });
+
+  it("keeps the old secret when a rotation cannot be saved", async () => {
+    const { webhooks } = setup();
+    const created = await register(webhooks, receiver());
+    const before = readFileSync(file, "utf8");
+    rmSync(dir, { recursive: true });
+    expect(() => webhooks.rotate(created.id, { graceSeconds: 0 })).toThrow();
+    mkdirSync(dir);
+    webhooks.close();
+    expect(JSON.parse(readFileSync(file, "utf8")).webhooks[0].secret).toBe(JSON.parse(before).webhooks[0].secret);
   });
 
   it("splits a page at batchSize", async () => {
@@ -355,6 +431,15 @@ describe("webhook routes", () => {
     const one = await call(g, "GET", `/v1/webhooks/${body.id}`);
     expect(await one.json()).toMatchObject({ id: body.id, status: "active" });
     expect(await (await call(g, "POST", `/v1/webhooks/${body.id}/resume`)).json()).toMatchObject({ status: "active" });
+    const rotated = (await (await call(g, "POST", `/v1/webhooks/${body.id}/rotate`)).json()) as { secret: string };
+    expect(rotated.secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(rotated).toHaveProperty("secretChangesAt");
+    expect(await (await call(g, "POST", `/v1/webhooks/${body.id}/rotate`, { graceSeconds: 0 })).json()).not.toHaveProperty("secretChangesAt");
+    expect((await call(g, "POST", `/v1/webhooks/${body.id}/rotate`, { graceSeconds: -1 })).status).toBe(400);
+    // A body with no content type is refused, not ignored: it may be shortening the grace period after a leak.
+    const untyped = new Request(`http://localhost/v1/webhooks/${body.id}/rotate`, { method: "POST", body: new TextEncoder().encode('{"graceSeconds":0}') });
+    expect((await g.fetch(untyped))!.status).toBe(415);
+    expect((await call(g, "GET", `/v1/webhooks/${body.id}/rotate`)).status).toBe(404);
     expect(g.status().webhooks).toBe(1);
     expect(g.metrics()).toContain('streamd_gateway_webhooks{status="active"} 1\n');
     expect((await call(g, "DELETE", `/v1/webhooks/${body.id}`)).status).toBe(204);

@@ -2,6 +2,7 @@ import type { AptosClient } from "@streamd/aptos";
 import type { TransfersOptions } from "./args.js";
 import { fromArray, runRecords } from "./records.js";
 import type { RecordsIO } from "./records.js";
+import { viewRequest } from "./view.js";
 
 /** The client is an `AptosClient` or a `SuiClient`, which take the same options here. */
 export type TransfersIO = RecordsIO<
@@ -13,11 +14,13 @@ export type TransfersIO = RecordsIO<
  * code, as `runRecords` does.
  */
 export function runTransfers(options: TransfersOptions, io: TransfersIO): Promise<number> {
-  const { asset, account, withAssetInfo } = options;
+  const { asset, account, withAssetInfo, withNames, view } = options;
   const narrowing = {
     ...(asset !== undefined && { asset }),
     ...(account !== undefined && { account }),
     ...(withAssetInfo && { withAssetInfo }),
+    ...(withNames && { withNames }),
+    ...(view !== undefined && { withState: viewRequest(view) }),
   };
   const { client } = io;
   return runRecords(options, {

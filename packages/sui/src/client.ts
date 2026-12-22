@@ -16,6 +16,8 @@ import type {
   Subscription,
   Transfer,
 } from "@streamd/core";
+import { activityDescriptor, activitySource } from "./activity.js";
+import type { SuiActivity, SuiActivityFilter, SuiActivityListenerOptions } from "./activity.js";
 import { SuiAdapter, requireDigest, requireTransactionBytes, suiDescriptor } from "./adapter.js";
 import { explain } from "./explain.js";
 import type { SuiExplainOptions, SuiTransactionExplanation } from "./explain.js";
@@ -160,6 +162,44 @@ export class SuiClient extends StreamdClient {
   async *iterateTransfers(filter: SuiTransferFilter = {}): AsyncGenerator<StreamdEvent<Transfer>, void, unknown> {
     const [query, rest] = this.transferQuery(filter);
     yield* query.iterateEvents<Transfer>(TRANSFER_DESCRIPTOR, rest);
+  }
+
+  /**
+   * Follow every transaction that affects `address` as it lands, one record
+   * per transaction whose `data` is a `SuiActivity`: its direction, the
+   * transfers the address took part in, its net change per coin type and
+   * every event. The envelope carries the digest, sender, timestamp and the
+   * PTB's one `MoveCall`, with `eventIndex` 0 and `type`
+   * `0x2::tx_context::TxContext`, since a plain coin transfer emits no event.
+   * Transfers are built and paired as `transfers()` builds them, so gas is
+   * left out. `address` may be a SuiNS name, resolved once. Under `withNames`,
+   * `names` holds the primary name of the address, the sender and every
+   * counterparty. Like `transfers()`, it is not a listener for `off()` or
+   * `listenerCount()`, and reads through a `SuiAdapter` over `sui`.
+   */
+  activity(address: string, callback: EventCallback<SuiActivity>, options: SuiActivityListenerOptions = {}): Subscription {
+    const { withAssetInfo, ...rest } = options;
+    const source = this.activityOf(address, withAssetInfo, rest);
+    return this.subscribe(activityDescriptor(address), callback as EventCallback, rest, undefined, rest.id, () => source);
+  }
+
+  /**
+   * Past activity of `address`, built as `activity()` builds it, over the
+   * range and options `getEvents` takes; `where` and `limit` apply to the records.
+   */
+  async getActivity(address: string, filter: SuiActivityFilter = {}): Promise<StreamdEvent<SuiActivity>[]> {
+    const { withAssetInfo, ...rest } = filter;
+    const source = this.activityOf(address, withAssetInfo, rest);
+    return new EventQuery(source, this.limiter, this.names).getEvents<SuiActivity>(activityDescriptor(address), rest);
+  }
+
+  /** The source an activity call reads, refusing a bad address, `withNames` or `withValue` at the call. */
+  private activityOf(address: string, withAssetInfo: boolean | undefined, options: { withNames?: unknown; withValue?: unknown }): EventAdapter {
+    // The React hook takes either chain's client, so the type alone does not rule it out.
+    if (options.withValue) throw new StreamdError("withValue is not served on this chain: its client prices no assets");
+    const ttl = this.names.ttl(options.withNames);
+    const name = ttl === undefined ? undefined : (a: string) => this.names.nameWithinSlot(a, ttl);
+    return activitySource(this.ledger, accountOf(this.sui, address), withAssetInfo, this.requestTimeout, name);
   }
 
   /**

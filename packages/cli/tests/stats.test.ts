@@ -59,7 +59,7 @@ describe("RequestStats through chainFor", () => {
     const client = chain.client();
     try {
       await client.getEvents(DESCRIPTOR, { fromVersion: 0n, toVersion: 20n });
-      await chain.adapter().getHeadVersion();
+      await chain.adapter().getHeadVersion(DESCRIPTOR);
     } finally {
       client.destroy();
     }

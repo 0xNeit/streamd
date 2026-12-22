@@ -4,7 +4,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { MemoryAdapter, StreamdClient, StreamdError, StreamdNetworkError, adapterMetrics, type EventAdapter } from "@streamd/core";
-import { StreamdDevtools, StreamdProvider, type StreamdDevtoolsProps } from "../src/index.js";
+import { StreamdDevtools, StreamdProvider, requestLog, type StreamdDevtoolsProps } from "../src/index.js";
 import { OTHER, TYPE, TestAdapter, ev } from "./fixtures.js";
 import { waitFor } from "./render.js";
 import pkg from "../package.json";
@@ -190,6 +190,47 @@ describe("StreamdDevtools", () => {
     await waitFor(() => expect(t.rows().map((r) => r[0])).toEqual(["two"]));
     first.destroy();
     await t.done();
+  });
+
+  it("shows recent requests in a second view, newest first", async () => {
+    const adapter = new TestAdapter([ev(1n), ev(2n)]);
+    const log = requestLog(adapter);
+    const client = new StreamdClient({ adapter: log.adapter });
+    client.on({ kind: "module", eventType: TYPE }, () => {}, LIVE);
+    const t = await mount(client, { requests: log });
+    const buttons = all(t.container, "[role=group] button") as HTMLButtonElement[];
+    expect(buttons.map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["Subscriptions", "true"], ["Requests", "false"]]);
+    await act(async () => buttons[1]!.click());
+    expect(all(t.container, "caption").map((c) => c.textContent)).toEqual(["Requests"]);
+    await waitFor(() => expect(t.rows().length).toBeGreaterThan(1));
+    expect(t.rows().at(-1)!.slice(1, 4)).toEqual([TYPE, "2", "yes"]);
+    expect(t.rows()[0]!.slice(1, 5)).toEqual([TYPE, "0", "no", "no"]);
+    expect(t.rows()[0]![6]).toMatch(/^\d+ms$/);
+    await act(async () => buttons[0]!.click());
+    expect(all(t.container, "caption").map((c) => c.textContent)).toEqual(["Subscriptions"]);
+    await t.done();
+  });
+
+  it("requestLog keeps a bounded log of counts and redacted errors", async () => {
+    let n = 0;
+    const log = requestLog(
+      {
+        fetchEvents: async () => {
+          if (++n === 3) throw new Error("GET https://node.example/v1/KEY failed");
+          return { events: [ev(BigInt(n))], nextCursor: "same", hasMore: true, final: n === 2 };
+        },
+      },
+      { limit: 2 },
+    );
+    const d = { kind: "module", eventType: TYPE } as const;
+    await log.adapter.fetchEvents(d, {});
+    await log.adapter.fetchEvents(d, { cursor: "same" });
+    await expect(log.adapter.fetchEvents(d, {})).rejects.toThrow("KEY");
+    expect(log.entries()).toEqual([
+      { at: expect.any(Number), descriptor: d, durationMs: expect.any(Number), error: "GET <url> failed" },
+      { at: expect.any(Number), descriptor: d, durationMs: expect.any(Number), events: 1, cursorMoved: false, hasMore: true, final: true },
+    ]);
+    for (const limit of [0, 1.5, Number.NaN]) expect(() => requestLog(new MemoryAdapter([]), { limit })).toThrow(StreamdError);
   });
 
   it("adds no runtime dependency", () => {

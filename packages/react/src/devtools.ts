@@ -8,13 +8,16 @@ import {
   type SubscriptionInfo,
 } from "@streamd/core";
 import { useStreamdClient } from "./context.js";
+import type { RequestLog, RequestLogEntry } from "./request-log.js";
 
 export interface StreamdDevtoolsProps {
   /** Use this client instead of the nearest `StreamdProvider`'s. */
   client?: StreamdClient;
   /** One `adapterMetrics` wrapper, or several by a label of your choosing. */
   metrics?: AdapterMetrics | Readonly<Record<string, AdapterMetrics>>;
-  /** How often the panel re-reads the client and metrics, in ms. Default 1000. */
+  /** A `requestLog` wrapper; adds a view of its recent `fetchEvents` calls. */
+  requests?: RequestLog;
+  /** How often the panel re-reads the client, metrics and requests, in ms. Default 1000. */
   interval?: number;
   /** Whether the panel starts open. Default false: only the toggle shows. */
   defaultOpen?: boolean;
@@ -23,6 +26,7 @@ export interface StreamdDevtoolsProps {
 interface View {
   rows: SubscriptionInfo[];
   metrics: [string, AdapterMetricsSnapshot][];
+  requests: RequestLogEntry[];
   at: number;
 }
 
@@ -151,21 +155,38 @@ function metricRows(metrics: View["metrics"]): ReactNode[][] {
   );
 }
 
+function requestRows(entries: RequestLogEntry[], now: number): ReactNode[][] {
+  const flag = (value: boolean | undefined) => (value === undefined ? "-" : value ? "yes" : "no");
+  return entries.map((e) => [
+    age(e.at, now),
+    summary(e.descriptor),
+    e.events === undefined ? "-" : String(e.events),
+    flag(e.cursorMoved),
+    flag(e.hasMore),
+    flag(e.final),
+    `${Math.round(e.durationMs)}ms`,
+    e.error ?? "",
+  ]);
+}
+
 /**
  * A floating panel listing the client's subscriptions, running and recently
- * ended, through `client.listSubscriptions()`, and the `metrics` given, re-read every
- * `interval`. Read-only: it shows cursors, errors and pause state and offers
+ * ended, through `client.listSubscriptions()`, the `metrics` given and, in a second
+ * view, the calls in `requests`, re-read every `interval`. Read-only: it shows cursors, errors and pause state and offers
  * no control over them. Renders nothing during server rendering; mount it in
  * development builds only.
  */
-export function StreamdDevtools({ client: explicit, metrics, interval = 1000, defaultOpen = false }: StreamdDevtoolsProps) {
+export function StreamdDevtools({ client: explicit, metrics, requests, interval = 1000, defaultOpen = false }: StreamdDevtoolsProps) {
   if (typeof interval !== "number" || !Number.isFinite(interval) || interval <= 0) {
     throw new StreamdError(`Invalid interval: ${String(interval)} (expected a positive number of ms)`);
   }
   const client = useStreamdClient(explicit);
   const latestMetrics = useRef(metrics);
   latestMetrics.current = metrics;
+  const latestRequests = useRef(requests);
+  latestRequests.current = requests;
   const [open, setOpen] = useState(defaultOpen);
+  const [showRequests, setShowRequests] = useState(false);
   const [view, setView] = useState<View | undefined>(undefined);
 
   useEffect(() => {
@@ -173,6 +194,7 @@ export function StreamdDevtools({ client: explicit, metrics, interval = 1000, de
       setView({
         rows: client.listSubscriptions({ ended: true }),
         metrics: sources(latestMetrics.current).map(([label, m]) => [label, m.snapshot()]),
+        requests: latestRequests.current?.entries() ?? [],
         at: Date.now(),
       });
     read();
@@ -181,6 +203,7 @@ export function StreamdDevtools({ client: explicit, metrics, interval = 1000, de
   }, [client, interval]);
 
   if (view === undefined) return null;
+  const logging = showRequests && requests !== undefined;
   const running = view.rows.filter((r) => !r.ended).length;
 
   return h(
@@ -190,13 +213,38 @@ export function StreamdDevtools({ client: explicit, metrics, interval = 1000, de
       h(
         "div",
         { style: BODY },
-        table(
+        requests !== undefined &&
+          h(
+            "div",
+            { role: "group", "aria-label": "View", style: { display: "flex", gap: 6, marginBottom: 8 } },
+            ...[false, true].map((value) =>
+              h(
+                "button",
+                {
+                  key: String(value),
+                  type: "button",
+                  style: value === logging ? { ...BUTTON, background: "#374151" } : BUTTON,
+                  "aria-pressed": value === logging,
+                  onClick: () => setShowRequests(value),
+                },
+                value ? "Requests" : "Subscriptions",
+              ),
+            ),
+          ),
+        logging &&
+          table(
+            "Requests",
+            ["when", "descriptor", "events", "cursor moved", "has more", "final", "latency", "error"],
+            requestRows(view.requests, view.at),
+            "No requests yet",
+          ),
+        !logging && table(
           "Subscriptions",
           ["id", "descriptor", "state", "cursor", "last version", "errors", "last success"],
           subscriptionRows(view.rows, view.at),
           "No subscriptions",
         ),
-        view.metrics.length > 0 &&
+        !logging && view.metrics.length > 0 &&
           table(
             "Adapter metrics",
             ["source", "method", "requests", "errors", "rate limited", "p50", "p95", "max"],

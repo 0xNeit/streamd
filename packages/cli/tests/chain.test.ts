@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { AptosClient, FullnodeScanAdapter } from "@streamd/aptos";
 import { SuiAdapter, SuiClient } from "@streamd/sui";
 import { ArchiveFallbackAdapter, PoolAdapter, StreamdNetworkError, StreamdTimeoutError } from "@streamd/core";
-import type { EventPage } from "@streamd/core";
+import type { EventDescriptor, EventPage } from "@streamd/core";
 import { chainFor, readThrough } from "../src/chain.js";
 import { isMissingModule } from "../src/sui.js";
 
@@ -15,13 +15,13 @@ afterEach(() => {
 });
 
 /** The URLs the adapter's head read reaches, with every request refused. */
-async function reached(adapter: { getHeadVersion(): Promise<bigint> }): Promise<string[]> {
+async function reached(adapter: { getHeadVersion(descriptor: EventDescriptor): Promise<bigint> }): Promise<string[]> {
   const urls: string[] = [];
   globalThis.fetch = (async (input: string | URL | Request) => {
     urls.push(input instanceof Request ? input.url : String(input));
     throw new Error("offline");
   }) as unknown as typeof fetch;
-  await adapter.getHeadVersion().catch(() => {});
+  await adapter.getHeadVersion(TYPE).catch(() => {});
   return urls;
 }
 
@@ -58,8 +58,8 @@ describe("chainFor", () => {
       return Response.json({ ledger_version: "42", oldest_ledger_version: "0", block_height: "7", oldest_block_height: "0" });
     }) as unknown as typeof fetch;
 
-    await primary.getHeadVersion();
-    await against.getHeadVersion();
+    await primary.getHeadVersion(TYPE);
+    await against.getHeadVersion(TYPE);
     expect(seen).toEqual([
       { url: "https://a.example/v1", auth: "Bearer k" },
       { url: "https://b.example/v1", auth: null },
@@ -74,6 +74,22 @@ describe("chainFor", () => {
     const custom = await chainFor({ chain: "sui", network: "mainnet", nodeUrl: "https://a.example:443" });
     expect((await reached(custom.adapter()))[0]).toStartWith("https://a.example:443/");
     expect((await reached(custom.adapter("https://b.example:443")))[0]).toStartWith("https://b.example:443/");
+  });
+});
+
+describe("chainFor --gateway", () => {
+  it("reads only the gateway, with its token, on either chain", async () => {
+    for (const chain of [undefined, "sui"] as const) {
+      const built = await chainFor({ network: "mainnet", gateway: "http://127.0.0.1:8787", token: "t0ken", ...(chain && { chain, durable: true }) });
+      const calls: unknown[][] = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(String(input), init);
+        calls.push([request.url, request.headers.get("authorization"), ((await request.json()) as { durable?: boolean }).durable]);
+        return Response.json({ events: [], hasMore: false });
+      }) as unknown as typeof fetch;
+      await built.adapter().fetchEvents({ kind: "module", eventType: "0x1::a::B" }, {});
+      expect(calls).toEqual([["http://127.0.0.1:8787/v1/fetch", "Bearer t0ken", chain && true]]);
+    }
   });
 });
 
@@ -152,7 +168,7 @@ describe("readThrough", () => {
     expect([first.nextCursor, second.nextCursor]).toEqual(["a-1", "b-1"]);
     await pool.fetchEvents(TYPE, { cursor: second.nextCursor });
     expect(b.seen).toEqual([undefined, "b-1"]);
-    expect(await pool.getHeadVersion()).toBe(1n);
+    expect(await pool.getHeadVersion(TYPE)).toBe(1n);
   });
 });
 
@@ -172,7 +188,7 @@ describe("readThrough with an archive", () => {
     const reads = readThrough(failing(410), [], archive);
     expect(reads).toBeInstanceOf(ArchiveFallbackAdapter);
     expect((await reads.fetchEvents(TYPE, {})).nextCursor).toBe("archive-1");
-    expect(await reads.getHeadVersion()).toBe(7n);
+    expect(await reads.getHeadVersion(TYPE)).toBe(7n);
   });
 
   it("keeps a pool as the fullnode side and moves nothing but a 410", async () => {
@@ -256,12 +272,12 @@ describe("chainFor nodes", () => {
         : Response.json({ ledger_version: "42", oldest_ledger_version: "0", block_height: "7", oldest_block_height: "0" });
     }) as unknown as typeof fetch;
     const [a] = chain.nodes();
-    const err = await a!.getHeadVersion().catch((e: unknown) => e);
+    const err = await a!.getHeadVersion(TYPE).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(StreamdNetworkError);
     expect((err as StreamdNetworkError).statusCode).toBe(429);
     expect(seen).toEqual(["https://a.example/v1"]);
     status = 200;
-    expect(await a!.getHeadVersion()).toBe(42n);
+    expect(await a!.getHeadVersion(TYPE)).toBe(42n);
     expect(await a!.getBlockHeights!(TYPE)).toEqual({ oldest: 0n, newest: 7n });
   });
 

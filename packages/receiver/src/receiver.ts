@@ -11,8 +11,8 @@ import { MemoryDedupStore } from "./store.js";
 import type { DedupStore } from "./store.js";
 
 export interface ReceiverOptions<TData = unknown> {
-  /** The secret `streamd forward --secret` signs with. Unsigned deliveries are refused. */
-  secret: string;
+  /** The secret `streamd forward --secret` signs with, or several while one is replaced. Unsigned deliveries are refused. */
+  secret: string | readonly string[];
   /**
    * Called with the delivery's events not handled before, in body order, and
    * not called when there are none. They are recorded as handled only once
@@ -84,7 +84,7 @@ function parseBody<TData>(body: Uint8Array, decode: readonly string[] | undefine
 
 /** The options both receivers take besides their handler. */
 export interface SharedOptions {
-  secret: string;
+  secret: string | readonly string[];
   store?: DedupStore;
   namespace?: string;
   maxBodyBytes?: number;
@@ -94,8 +94,10 @@ export interface SharedOptions {
 /** What both receivers share: the option checks, the request checks before parsing, and the dedup flow. */
 export function receiverCore(name: string, options: SharedOptions) {
   const { secret, namespace } = options;
-  if (typeof secret !== "string" || secret === "") {
-    throw new StreamdError(`${name}: secret must be a non-empty string`);
+  // Copied, so a list changed later cannot empty the check.
+  const secrets = Array.isArray(secret) ? [...(secret as readonly string[])] : [secret as string];
+  if (secrets.length === 0 || secrets.some((s) => typeof s !== "string" || s === "")) {
+    throw new StreamdError(`${name}: secret must be a non-empty string, or a non-empty list of them`);
   }
   if (namespace !== undefined && (typeof namespace !== "string" || namespace === "")) {
     throw new StreamdError(`${name}: namespace must be a non-empty string`);
@@ -131,7 +133,7 @@ export function receiverCore(name: string, options: SharedOptions) {
       if (declared !== null && Number(declared) > maxBodyBytes) return reply(413, "body too large");
       const body = await readBody(request, maxBodyBytes);
       if (body === undefined) return reply(413, "body too large");
-      if (!(await verifyWebhook(body, request.headers.get(WEBHOOK_SIGNATURE_HEADER), secret))) {
+      if (!(await verifyWebhook(body, request.headers.get(WEBHOOK_SIGNATURE_HEADER), secrets))) {
         return reply(401, "invalid signature");
       }
       return body;

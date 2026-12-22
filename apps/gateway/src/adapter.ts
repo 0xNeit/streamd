@@ -9,6 +9,12 @@ export interface GatewayAdapterOptions {
   url: string;
   /** The gateway's token, sent as `Authorization: Bearer`. */
   token?: string;
+  /**
+   * Set it when a cursor is saved and resumed later. A walk with no start then
+   * reads through the gateway's node, starting where that node starts one, since
+   * a live topic's cursor is lost once the gateway restarts or drops the topic.
+   */
+  durable?: boolean;
   /** Defaults to the global `fetch`. */
   fetch?: Fetch;
 }
@@ -24,6 +30,7 @@ export class GatewayAdapter implements EventAdapter {
   private readonly base: string;
   private readonly token?: string;
   private readonly fetchFn: Fetch;
+  private readonly durable: boolean;
 
   constructor(options: GatewayAdapterOptions) {
     let url: URL;
@@ -35,11 +42,12 @@ export class GatewayAdapter implements EventAdapter {
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new StreamdError(`Not an http(s) gateway URL: ${options.url}`);
     this.base = url.href.replace(/\/+$/, "");
     this.token = options.token;
+    this.durable = options.durable === true;
     this.fetchFn = options.fetch ?? ((url, init) => fetch(url, init));
   }
 
   async fetchEvents(descriptor: EventDescriptor, options: FetchOptions): Promise<EventPage> {
-    return parsePage(await this.call("fetch", { descriptor, options }));
+    return parsePage(await this.call("fetch", { descriptor, options, ...(this.durable && { durable: true }) }));
   }
 
   async getHeadVersion(descriptor: EventDescriptor): Promise<bigint> {

@@ -10,16 +10,21 @@ import { parseCommand, USAGE, UsageError } from "./args.js";
 import type {
   ActivityCommandOptions,
   AlertOptions,
+  BacktestOptions,
+  CountOptions,
   BalancesCommandOptions,
   CheckOptions,
   CodegenOptions,
   CompareOptions,
+  ConformanceOptions,
   CoverageOptions,
   Endpoint,
   ExplainCommandOptions,
   ForwardOptions,
   HoldersCommandOptions,
+  MonitorCommandOptions,
   PositionsCommandOptions,
+  ProvenanceCommandOptions,
   HandlesOptions,
   InspectOptions,
   MonitorOptions,
@@ -32,6 +37,7 @@ import type {
   StoreAdminOptions,
   StoreOptions,
   StoreRecordsOptions,
+  StoreTablesOptions,
   SwapsCommandOptions,
   TailOptions,
   TraceCommandOptions,
@@ -40,21 +46,26 @@ import type {
   UpgradesCommandOptions,
   WatchCommandOptions,
 } from "./args.js";
-import { runAlert } from "./alert.js";
+import { runAlert, runBacktest } from "./alert.js";
 import { parseRules } from "./alert-rules.js";
 import type { AlertRule } from "./alert-rules.js";
 import { runBalances } from "./balances.js";
-import { openCache } from "./cache.js";
+import { cacheNamespace, openCache } from "./cache.js";
 import type { PageCache } from "./cache.js";
-import { aptosCodegenLoader, aptosConfig, chainFor, resourceReader } from "./chain.js";
+import { aptosCodegenLoader, aptosConfig, chainFor, gatewayAdapter, resourceReader } from "./chain.js";
 import { runCheck } from "./check.js";
 import { runCompare } from "./compare.js";
+import { runConformance } from "./conformance.js";
 import { runCoverage } from "./coverage.js";
 import { checkGenerated } from "./codegen-check.js";
 import { runCodegenWatch } from "./codegen-watch.js";
 import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
-import { generateEventTypes } from "@streamd/codegen";
+import { generateEventTypes, generateJsonSchema } from "@streamd/codegen";
+import type { HistoryDatabase } from "@streamd/gateway";
+import { MemoryAdapter, StreamdClient } from "@streamd/core";
+import type { CachingAdapterOptions } from "@streamd/core";
+import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
 import { startLocalnet } from "@streamd/testing";
 import { message } from "./format.js";
@@ -64,17 +75,21 @@ import { runHandles } from "./handles.js";
 import { runInspect } from "./inspect.js";
 import { runMonitor, serveMetrics } from "./monitor.js";
 import { runName } from "./name.js";
+import { runCount } from "./count.js";
+import { runGrouped } from "./group.js";
 import { runQuery } from "./query.js";
 import { runRecord, writeAtomically } from "./record.js";
-import { runActivity, runSales, runSwaps, runUpgrades } from "./records.js";
+import { runActivity, runProvenance, runSales, runSwaps, runUpgrades } from "./records.js";
 import type { RecordsIO } from "./records.js";
 import { runServe } from "./serve.js";
-import { sqlTables } from "./sql.js";
+import { eventTablesOf, sqlTables } from "./sql.js";
 import { RequestStats, onStatsSignal } from "./stats.js";
-import { connectPostgres, openDatabase, runStore, runStoreAdmin, runStoreRecords } from "./store.js";
+import { connectPostgres, openDatabase, runStore, runStoreAdmin, runStoreRecords, runStoreTables } from "./store.js";
+import type { OpenDatabase } from "./store.js";
 import { runTail } from "./tail.js";
 import { runHolders } from "./holders.js";
 import { runPositions } from "./positions.js";
+import { runMonitorState } from "./monitors.js";
 import { runTrace } from "./trace.js";
 import { runTransfers } from "./transfers.js";
 import { runTx } from "./tx.js";
@@ -96,12 +111,17 @@ function parse(argv: string[]): ParsedCommand | undefined {
   }
 }
 
-/** The endpoint's chain, a client over it, and a signal that the first SIGINT or a SIGTERM aborts. */
-async function setup(endpoint: Endpoint, cache?: PageCache, counts = stats) {
+/** Aborts on SIGTERM or the first SIGINT, to stop cleanly; a second SIGINT means stop now. */
+function interruptible(): AbortController {
   const controller = new AbortController();
-  // The first SIGINT stops cleanly; a second one means stop now.
   process.on("SIGINT", () => (controller.signal.aborted ? process.exit(130) : controller.abort()));
   process.once("SIGTERM", () => controller.abort());
+  return controller;
+}
+
+/** The endpoint's chain, a client over it, and a signal that the first SIGINT or a SIGTERM aborts. */
+async function setup(endpoint: Endpoint, cache?: CachingAdapterOptions, counts = stats) {
+  const controller = interruptible();
   const chain = await chainFor(endpoint, cache, counts);
   return { chain, client: chain.client(), controller };
 }
@@ -113,28 +133,53 @@ async function forward(options: ForwardOptions): Promise<number> {
       client,
       error: (message) => process.stderr.write(`${message}\n`),
       signal: controller.signal,
-      headVersion: () => chain.adapter().getHeadVersion(),
+      headVersion: () => chain.adapter().getHeadVersion(options.descriptor),
     });
   } finally {
     client.destroy();
   }
 }
 
-async function alert(options: AlertOptions): Promise<number> {
+/** The rules in `options.rules`, or undefined once the reason they cannot be used is reported. */
+function loadRules(options: AlertOptions | BacktestOptions): AlertRule[] | undefined {
   let text: string;
-  let rules: AlertRule[];
   try {
     text = readFileSync(options.rules, "utf8");
   } catch (err) {
     process.stderr.write(`streamd: cannot read rules file: ${message(err)}\n`);
-    return 1;
+    return undefined;
   }
   try {
-    rules = parseRules(text, options.rules, options.chain === "sui");
+    return parseRules(text, options.rules, options.chain === "sui");
   } catch (err) {
     process.stderr.write(`streamd: ${message(err)}\n`);
-    return 1;
+    return undefined;
   }
+}
+
+async function backtest(options: BacktestOptions): Promise<number> {
+  const rules = loadRules(options);
+  if (rules === undefined) return 1;
+  // In memory only: rules over one descriptor read the same range, so later ones reuse its settled pages.
+  const { chain, client, controller } = await setup(options, {});
+  const out = stdout(controller);
+  try {
+    const code = await runBacktest(options, rules, {
+      client,
+      headVersion: (descriptor) => chain.adapter().getHeadVersion(descriptor),
+      write: out.write,
+      error: (message) => process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    });
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function alert(options: AlertOptions): Promise<number> {
+  const rules = loadRules(options);
+  if (rules === undefined) return 1;
   const { client, controller } = await setup(options);
   try {
     return await runAlert(options, rules, {
@@ -147,13 +192,45 @@ async function alert(options: AlertOptions): Promise<number> {
   }
 }
 
+/** `serve --from-file`: a gateway over saved `tail` output, with no node. */
+async function serveFile(options: ServeOptions, path: string): Promise<number> {
+  const error = (text: string) => void process.stderr.write(`${text}\n`);
+  let adapter: MemoryAdapter;
+  try {
+    adapter = MemoryAdapter.fromJsonLines(readFileSync(path, "utf8"));
+  } catch (err) {
+    error(`streamd: cannot serve ${path}: ${message(err)}`);
+    return 1;
+  }
+  const controller = interruptible();
+  const client = new StreamdClient({ adapter });
+  try {
+    return await runServe(options, { client, adapter, error, signal: controller.signal });
+  } finally {
+    client.destroy();
+  }
+}
+
 async function serve(options: ServeOptions): Promise<number> {
+  if (options.fromFile !== undefined) return serveFile(options, options.fromFile);
   // Always counted, for /metrics; the --stats counts when given, so both report the same calls.
   const counts = stats ?? new RequestStats();
+  let db: OpenDatabase | undefined;
+  if (options.db !== undefined) {
+    try {
+      db = await openDatabase(options.db);
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    } catch (err) {
+      process.stderr.write(`streamd: cannot open ${options.db}: ${message(err)}\n`);
+      return 1;
+    }
+  }
   const { chain, client, controller } = await setup(options, undefined, counts);
   try {
     return await runServe(options, {
       client,
+      // The chain is named because cacheNamespace, made for a cache Sui never uses, assumes Aptos.
+      ...(db !== undefined && { history: { db: db as HistoryDatabase, source: `${options.chain ?? "aptos"} ${cacheNamespace(options)}` } }),
       adapter: chain.adapter(),
       metrics: () => counts.sources(),
       error: (message) => process.stderr.write(`${message}\n`),
@@ -161,10 +238,11 @@ async function serve(options: ServeOptions): Promise<number> {
     });
   } finally {
     client.destroy();
+    db?.close?.();
   }
 }
 
-async function store<O extends StoreOptions | StoreRecordsOptions>(
+async function store<O extends StoreOptions | StoreRecordsOptions | StoreTablesOptions>(
   options: O,
   run: (options: O, io: Parameters<typeof runStore>[1]) => Promise<number>,
 ): Promise<number> {
@@ -224,12 +302,14 @@ async function tail(options: TailOptions): Promise<number> {
   const { client, controller } = await setup(options);
   const out = stdout(controller);
   try {
-    const code = await runTail(options, {
+    const io = {
       client,
       write: out.write,
-      error: (message) => process.stderr.write(`${message}\n`),
+      error: (message: string) => void process.stderr.write(`${message}\n`),
       signal: controller.signal,
-    });
+    };
+    const { byTransaction } = options;
+    const code = await (byTransaction === undefined ? runTail(options, io) : runGrouped({ ...options, byTransaction }, io));
     return out.exitCode(code);
   } finally {
     client.destroy();
@@ -257,7 +337,25 @@ async function query(options: QueryOptions, cache?: PageCache): Promise<number> 
   const { client, controller } = await setup(options, cache);
   const out = stdout(controller);
   try {
-    const code = await runQuery(options, {
+    const io = {
+      client,
+      write: out.write,
+      error: (message: string) => void process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    };
+    const { byTransaction } = options;
+    const code = await (byTransaction === undefined ? runQuery(options, io) : runGrouped({ ...options, byTransaction }, io));
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function count(options: CountOptions): Promise<number> {
+  const { client, controller } = await setup(options);
+  const out = stdout(controller);
+  try {
+    const code = await runCount(options, {
       client,
       write: out.write,
       error: (message) => process.stderr.write(`${message}\n`),
@@ -396,11 +494,55 @@ async function holders(options: HoldersCommandOptions): Promise<number> {
   }
 }
 
+async function provenance(options: ProvenanceCommandOptions): Promise<number> {
+  const { chain, client, controller } = await setup(options);
+  let indexer;
+  try {
+    // The parser refuses --chain sui, so the chain is Aptos's, which has indexer().
+    indexer = chain.indexer!(options.indexer);
+  } catch (err) {
+    client.destroy();
+    process.stderr.write(`streamd: ${message(err)}\n`);
+    return 1;
+  }
+  const out = stdout(controller);
+  try {
+    const code = await runProvenance(options, {
+      // The parser refuses --chain sui, so this is always an AptosClient.
+      client: client as AptosClient,
+      indexer,
+      write: out.write,
+      error: (message) => process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    });
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
 async function positions(options: PositionsCommandOptions): Promise<number> {
   const { client, controller } = await setup(options);
   const out = stdout(controller);
   try {
     const code = await runPositions(options, {
+      // The parser refuses --chain sui, so this is always an AptosClient.
+      client: client as AptosClient,
+      write: out.write,
+      error: (message) => process.stderr.write(`${message}\n`),
+      signal: controller.signal,
+    });
+    return out.exitCode(code);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function monitorState(options: MonitorCommandOptions): Promise<number> {
+  const { client, controller } = await setup(options);
+  const out = stdout(controller);
+  try {
+    const code = await runMonitorState(options, {
       // The parser refuses --chain sui, so this is always an AptosClient.
       client: client as AptosClient,
       write: out.write,
@@ -522,6 +664,15 @@ async function compare(options: CompareOptions): Promise<number> {
   });
 }
 
+async function conformance(options: ConformanceOptions): Promise<number> {
+  const adapter = options.gateway === undefined ? (await chainFor(options)).adapter() : gatewayAdapter(options);
+  return runConformance(options, {
+    adapter,
+    write: (line) => process.stdout.write(line),
+    error: (text) => process.stderr.write(`${text}\n`),
+  });
+}
+
 async function monitor(options: MonitorOptions): Promise<number> {
   const controller = new AbortController();
   process.once("SIGINT", () => controller.abort());
@@ -552,17 +703,19 @@ async function monitor(options: MonitorOptions): Promise<number> {
   }
 }
 
-async function suiSource(options: CodegenOptions): Promise<string> {
+type Generate = (extra?: GenerateOptions) => Promise<string>;
+
+/** `generate` over `modules`, read from the endpoint's chain. */
+async function generator(endpoint: Endpoint, modules: ModuleRef[], generate = generateEventTypes): Promise<Generate> {
+  if (endpoint.chain !== "sui") {
+    const { load, list } = aptosCodegenLoader(aptosConfig(endpoint));
+    return (extra) => generate(modules, load, { ...extra, list });
+  }
   const [{ SuiGrpcClient }, { networks: suiNetworks }] = await loadSui();
-  const preset = suiNetworks[options.network as SuiNetworkPreset["network"]];
-  const grpc = new SuiGrpcClient({ ...preset, ...(options.nodeUrl !== undefined && { baseUrl: options.nodeUrl }) });
+  const preset = suiNetworks[endpoint.network as SuiNetworkPreset["network"]];
+  const grpc = new SuiGrpcClient({ ...preset, ...(endpoint.nodeUrl !== undefined && { baseUrl: endpoint.nodeUrl }) });
   const { targets, load } = suiCodegen(grpc.movePackageService);
-  return generateEventTypes(await targets(options.modules), load, {
-    dialect: SUI_DIALECT,
-    validators: options.validators === true,
-    arbitraries: options.arbitraries === true,
-    ...(options.sql !== undefined && { tables: sqlTables(options.sql) }),
-  });
+  return async (extra) => generate(await targets(modules), load, { ...extra, dialect: SUI_DIALECT });
 }
 
 async function write(options: CodegenOptions, source: string): Promise<number> {
@@ -578,11 +731,9 @@ async function write(options: CodegenOptions, source: string): Promise<number> {
 }
 
 async function codegen(options: CodegenOptions): Promise<number> {
-  if (options.chain === "sui") return write(options, await suiSource(options));
-  const { load, list } = aptosCodegenLoader(aptosConfig(options));
+  const from = await generator(options, options.modules, options.jsonSchema ? generateJsonSchema : generateEventTypes);
   const generate = () =>
-    generateEventTypes(options.modules, load, {
-      list,
+    from({
       validators: options.validators === true,
       arbitraries: options.arbitraries === true,
       ...(options.sql !== undefined && { tables: sqlTables(options.sql) }),
@@ -646,12 +797,23 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   if (parsed.command === "codegen") return codegen(parsed.options);
   if (parsed.command === "coverage") return coverage(parsed.options);
   if (parsed.command === "compare") return compare(parsed.options);
+  if (parsed.command === "conformance") return conformance(parsed.options);
   if (parsed.command === "monitor") return monitor(parsed.options);
   if (parsed.command === "serve") return serve(parsed.options);
   if (parsed.command === "store") return store(parsed.options, runStore);
   if (parsed.command === "store-records") return store(parsed.options, runStoreRecords);
+  if (parsed.command === "store-tables") {
+    return store(parsed.options, (options, io) =>
+      runStoreTables(options, io, async () => {
+        const generate = await generator(options, options.tables);
+        return eventTablesOf((tables) => generate({ tables }));
+      }),
+    );
+  }
   if (parsed.command === "store-admin") return storeAdmin(parsed.options);
   if (parsed.command === "alert") return alert(parsed.options);
+  if (parsed.command === "backtest") return backtest(parsed.options);
+  if (parsed.command === "count") return count(parsed.options);
   if (parsed.command === "check") return check(parsed.options);
   if (parsed.command === "record") return withCache(parsed.options, (cache) => record(parsed.options, cache));
   if (parsed.command === "query") return withCache(parsed.options, (cache) => query(parsed.options, cache));
@@ -665,6 +827,8 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   if (parsed.command === "trace") return indexed(parsed.options, runTrace);
   if (parsed.command === "holders") return holders(parsed.options);
   if (parsed.command === "positions") return positions(parsed.options);
+  if (parsed.command === "monitor-state") return monitorState(parsed.options);
+  if (parsed.command === "provenance") return provenance(parsed.options);
   if (parsed.command === "balances") return balances(parsed.options);
   if (parsed.command === "watch") return watch(parsed.options);
   if (parsed.command === "inspect") return inspect(parsed.options);

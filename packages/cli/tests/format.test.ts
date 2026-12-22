@@ -115,3 +115,23 @@ describe("prettyEvent", () => {
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
   });
 });
+
+describe("prettyEvent with a looked-up name", () => {
+  const line = (senderName: string | null) => prettyEvent(ev({ sender: "0x1", senderName }));
+
+  it("shows the name in the sender column, clipped and with control characters replaced", () => {
+    expect(line("alice.apt")).toContain(`  ${"alice.apt".padEnd(11)}  {`);
+    expect(line("a-very-long-name.apt")).toContain("  a-very-lon\u2026  {");
+    expect(line("a\u001b[2J.apt")).toContain("  a?[2J.apt");
+  });
+
+  it("keeps the address when the sender has no name", () => {
+    expect(line(null)).toContain(`  ${"0x1".padEnd(11)}  {`);
+  });
+});
+
+describe("prettyEvent with a view result", () => {
+  it("appends the state after the payload", () => {
+    expect(prettyEvent(ev({ state: ["5", true] }))).toEndWith('{"amount":"100"}  ["5",true]');
+  });
+});

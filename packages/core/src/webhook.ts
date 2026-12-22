@@ -19,20 +19,22 @@ function subtleCrypto(name: string): SubtleCrypto {
 /**
  * Whether `signature`, the `x-streamd-signature` header value, is a valid
  * HMAC-SHA256 of `body` under `secret`, as `streamd forward --secret` sends it.
+ * Given several secrets, as while one is being replaced, any of them may have signed.
  *
  * Pass the raw request body, before parsing: a string is encoded as UTF-8, and
  * re-serialised JSON will not match. The hex is accepted in either case. A
  * missing or malformed header is `false`; the comparison is Web Crypto's
- * `verify`, which runs in constant time. Throws `StreamdError` for an empty
- * secret, a body that is neither a string nor bytes, or no `crypto.subtle`.
+ * `verify`, which runs in constant time. Throws `StreamdError` for no secret or an empty
+ * one, a body that is neither a string nor bytes, or no `crypto.subtle`.
  */
 export async function verifyWebhook(
   body: string | Uint8Array,
   signature: string | null | undefined,
-  secret: string,
+  secret: string | readonly string[],
 ): Promise<boolean> {
-  if (typeof secret !== "string" || secret === "") {
-    throw new StreamdError("verifyWebhook: secret must be a non-empty string");
+  const secrets = typeof secret === "string" ? [secret] : secret;
+  if (!Array.isArray(secrets) || secrets.length === 0 || secrets.some((s) => typeof s !== "string" || s === "")) {
+    throw new StreamdError("verifyWebhook: secret must be a non-empty string, or a non-empty list of them");
   }
   if (typeof body !== "string" && !(body instanceof Uint8Array)) {
     throw new StreamdError("verifyWebhook: body must be the raw request body, a string or Uint8Array");
@@ -42,10 +44,13 @@ export async function verifyWebhook(
   if (hex === undefined) return false;
   const mac = new Uint8Array(32);
   for (let i = 0; i < 32; i++) mac[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  const key = await subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   // Copied, so a Buffer or a view of a shared buffer arrives as the ArrayBuffer-backed bytes Web Crypto takes.
   const data = typeof body === "string" ? encoder.encode(body) : new Uint8Array(body);
-  return subtle.verify("HMAC", key, mac, data);
+  for (const candidate of secrets) {
+    const key = await subtle.importKey("raw", encoder.encode(candidate), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    if (await subtle.verify("HMAC", key, mac, data)) return true;
+  }
+  return false;
 }
 
 /** The `sha256=<hex>` HMAC of `body` under `secret`, the header value `verifyWebhook` checks. */

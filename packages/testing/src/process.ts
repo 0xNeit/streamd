@@ -5,11 +5,30 @@ const OUTPUT_LINES = 40;
 const READY_POLL = 250;
 const STOP_GRACE = 20_000;
 
-/** A running `aptos node run-localnet`. */
+/** A running local network. */
 export interface NodeProcess {
-  /** SIGINT, then SIGKILL after the grace period; resolves once the process has exited. */
+  /** The kind's stop signal, then SIGKILL after the grace period; resolves once the process has exited. */
   stop(): Promise<void>;
 }
+
+/** How a CLI's local network differs from the aptos one's. */
+export interface NodeKind {
+  /** The CLI's name in errors. */
+  name: string;
+  /** Whether the ready URL's answer says everything has started. */
+  ready(response: Response): Promise<boolean>;
+  stopSignal: NodeJS.Signals;
+  env?: NodeJS.ProcessEnv;
+}
+
+const APTOS: NodeKind = {
+  name: "aptos",
+  stopSignal: "SIGINT",
+  async ready(response) {
+    const body = (await response.json()) as { not_ready?: unknown };
+    return Array.isArray(body?.not_ready) && body.not_ready.length === 0;
+  },
+};
 
 /** Spawns `cli` with `args` and resolves once `readyUrl` reports nothing left to start. */
 export async function startNode(
@@ -18,13 +37,14 @@ export async function startNode(
   readyUrl: string,
   readyTimeout: number,
   stopGrace = STOP_GRACE,
+  kind: NodeKind = APTOS,
 ): Promise<NodeProcess> {
   // Anything already answering would pass the ready check in place of this node.
   const taken = await fetch(readyUrl, { signal: AbortSignal.timeout(2000) }).then(() => true, () => false);
   if (taken) {
     throw new StreamdError(`Something is already serving a localnet ready check at ${readyUrl}`);
   }
-  const child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"], ...(kind.env !== undefined && { env: kind.env }) });
   const output: string[] = [];
   const keep = (chunk: Buffer) => {
     output.push(...chunk.toString().split("\n").filter((line) => line.trim() !== ""));
@@ -41,13 +61,13 @@ export async function startNode(
   exited.then(() => process.off("exit", killOnExit));
 
   const failed = new Promise<never>((_, reject) => {
-    child.on("error", (err) => reject(spawnError(cli, err)));
+    child.on("error", (err) => reject(spawnError(cli, err, kind.name)));
     exited.then(() => reject(new StreamdError(`The localnet exited before it was ready:\n${output.join("\n")}`)));
   });
 
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGINT");
+    child.kill(kind.stopSignal);
     const timer = new AbortController();
     await Promise.race([exited, sleep(stopGrace, timer.signal).catch(() => {})]);
     timer.abort();
@@ -61,7 +81,7 @@ export async function startNode(
   try {
     await Promise.race([
       failed,
-      waitReady(readyUrl, deadline.signal),
+      waitReady(readyUrl, kind.ready, deadline.signal),
       sleep(readyTimeout, deadline.signal).then(() => {
         throw new StreamdTimeoutError(`The localnet was not ready after ${readyTimeout}ms:\n${output.join("\n")}`, readyTimeout);
       }),
@@ -79,10 +99,10 @@ export async function startNode(
 }
 
 /** The error for a CLI that could not be spawned, naming the install when it is missing. */
-export function spawnError(cli: string, err: NodeJS.ErrnoException): StreamdError {
+export function spawnError(cli: string, err: NodeJS.ErrnoException, name = "aptos"): StreamdError {
   return err.code === "ENOENT"
-    ? new StreamdError(`The aptos CLI was not found at "${cli}"; install it, or pass its path as \`cli\``, err)
-    : new StreamdError(`Could not start the aptos CLI: ${err.message}`, err);
+    ? new StreamdError(`The ${name} CLI was not found at "${cli}"; install it, or pass its path as \`cli\``, err)
+    : new StreamdError(`Could not start the ${name} CLI: ${err.message}`, err);
 }
 
 async function kill(child: ChildProcess, exited: Promise<void>): Promise<void> {
@@ -91,18 +111,16 @@ async function kill(child: ChildProcess, exited: Promise<void>): Promise<void> {
   await exited;
 }
 
-async function waitReady(url: string, signal: AbortSignal): Promise<void> {
+async function waitReady(url: string, ready: NodeKind["ready"], signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
-    if (await isReady(url, signal)) return;
+    if (await isReady(url, ready, signal)) return;
     await sleep(READY_POLL, signal).catch(() => {});
   }
 }
 
-async function isReady(url: string, signal: AbortSignal): Promise<boolean> {
+async function isReady(url: string, ready: NodeKind["ready"], signal: AbortSignal): Promise<boolean> {
   try {
-    const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]) });
-    const body = (await response.json()) as { not_ready?: unknown };
-    return Array.isArray(body?.not_ready) && body.not_ready.length === 0;
+    return await ready(await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]) }));
   } catch {
     return false;
   }

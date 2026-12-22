@@ -2,12 +2,25 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Server, WebSocketHandler } from "bun";
 import { DEFAULT_LIMIT, RequestLimiter, SharedFetches, StreamdError, StreamdNetworkError, isObject, pageJson, redactSecrets } from "@streamd/core";
 import type { EventAdapter, EventDescriptor, FetchOptions, PrometheusSource, StreamdClient } from "@streamd/core";
+import { TopicHistory } from "./history.js";
+import type { HistoryOptions } from "./history.js";
 import { METRICS_CONTENT_TYPE, renderMetrics } from "./metrics.js";
 import { Topics } from "./topics.js";
 import type { Entry, Subscriber, Topic, TopicStatus } from "./topics.js";
 import { Webhooks } from "./webhooks.js";
 import type { WebhooksOptions } from "./webhooks.js";
 import { parseDescriptor, parseFetchOptions, toJson, toWireError } from "./wire.js";
+
+/** What a scoped token opens: the live streams, `GatewayAdapter`'s reads, or the webhook API. */
+export const GATEWAY_SCOPES = ["streams", "fetch", "webhooks"] as const;
+export type GatewayScope = (typeof GATEWAY_SCOPES)[number];
+
+export interface GatewayToken {
+  /** Names the token in errors, which never show it. */
+  name: string;
+  token: string;
+  scopes: readonly GatewayScope[];
+}
 
 export interface GatewayOptions {
   /** Every topic polls through this client, so its limits and defaults apply. */
@@ -24,10 +37,12 @@ export interface GatewayOptions {
   /** After this many ms an upstream read fails with a `StreamdNetworkError` (default: 30000). */
   requestTimeout?: number;
   /**
-   * When set, every request must carry it as `Authorization: Bearer` or
-   * `access_token`. Without it, only requests whose `Host` is loopback are served.
+   * Opens every route, carried as `Authorization: Bearer` or `access_token`.
+   * With neither it nor `tokens`, only requests whose `Host` is loopback are served.
    */
   token?: string;
+  /** Tokens that open only the routes in their scopes; `/v1/status` and `/metrics` stay `token`'s. */
+  tokens?: readonly GatewayToken[];
   /** Browser origins answered with CORS headers and let open WebSockets; `"*"` for any. */
   allowOrigins?: readonly string[];
   /** Distinct descriptors followed at once (default: 32). */
@@ -38,12 +53,18 @@ export interface GatewayOptions {
   buffer?: number;
   /** How long, in ms, a topic outlives its last client (default: 60000). */
   linger?: number;
-  /** Unsent bytes past which a stream is closed, to be resumed by its client (default: 1 MiB). */
+  /** Unsent bytes past which a live stream is closed, to be resumed by its client; one catching up waits instead, so give the server an idle timeout (default: 1 MiB). */
   maxQueuedBytes?: number;
   /** Interval, in ms, of the SSE keepalive comment (default: 15000). */
   keepAlive?: number;
   pollInterval?: number;
   batchSize?: number;
+  /**
+   * Keeps each topic's events and position in SQLite, so clients resume past
+   * `buffer` and across a restart. The database is the caller's to close, after
+   * the gateway, and serves one gateway at a time.
+   */
+  history?: HistoryOptions;
   /**
    * Enables `/v1/webhooks`: registered webhooks kept in `webhooks.file`, each
    * polled through `client` (at `pollInterval` unless it sets its own),
@@ -73,6 +94,8 @@ export interface SocketData {
   /** The id to resume after, read again at `open` so nothing published in between is missed. */
   after: string;
   close?: () => void;
+  /** Sends more of the backlog, once what was sent has drained. */
+  drain?: () => void;
 }
 
 export interface Gateway {
@@ -167,13 +190,15 @@ async function readJson(request: Request): Promise<unknown> {
   }
 }
 
-async function readBody(request: Request): Promise<{ descriptor: EventDescriptor; options: FetchOptions }> {
+async function readBody(request: Request): Promise<{ descriptor: EventDescriptor; options: FetchOptions; durable: boolean }> {
   const body = await readJson(request);
   if (!isObject(body)) throw new StreamdError("The request body must be an object");
-  return { descriptor: parseDescriptor(body.descriptor), options: parseFetchOptions(body.options) };
+  const { durable = false } = body;
+  if (typeof durable !== "boolean") throw new StreamdError('"durable" must be a boolean');
+  return { descriptor: parseDescriptor(body.descriptor), options: parseFetchOptions(body.options), durable };
 }
 
-const WEBHOOK_PATH = /^\/v1\/webhooks\/([0-9a-f]{16})(\/resume)?$/;
+const WEBHOOK_PATH = /^\/v1\/webhooks\/([0-9a-f]{16})(?:\/(resume|rotate))?$/;
 
 function notFound(): Response {
   return json({ error: { name: "Error", message: "Not found" } }, 404);
@@ -185,19 +210,57 @@ function live(options: FetchOptions): boolean {
   return cursor === undefined && fromVersion === undefined && toVersion === undefined && offset === undefined && orderBy !== "desc";
 }
 
+/** Entries read at a time for a stream that is catching up. */
+const BACKLOG_PAGE = 100;
+
 /**
- * The topic and the entries a stream starts with: none at the newest event,
- * or everything after `lastEventId`, which must still be held.
+ * What a stream still catching up is owed when its topic ends for good, at most
+ * the memory ring. With a history the topic reopens, and its client resumes.
  */
+function unsent(topic: Topic, sent: number): readonly Entry[] {
+  return topic.kept || sent >= topic.seq ? [] : (topic.read(sent, topic.seq - sent) ?? []);
+}
+
+/** The topic and where a stream starts in it: its newest event, or `lastEventId`, which must still be held. */
 function resume(topics: Topics, descriptor: EventDescriptor, lastEventId: string | null) {
   const topic = topics.open(descriptor);
-  if (lastEventId === null || lastEventId === "") return { topic, backlog: [] as Entry[] };
-  const backlog = topic.after(lastEventId);
-  if (backlog === undefined) {
+  if (lastEventId === null || lastEventId === "") return { topic, start: topic.seq };
+  const start = topic.position(lastEventId);
+  if (start === undefined) {
     topics.touch(topic);
     throw new StreamdNetworkError(`Event ${lastEventId} is no longer held; start the stream again`, 410);
   }
-  return { topic, backlog };
+  return { topic, start };
+}
+
+/** A token's digest and what it opens. */
+interface Grant {
+  digest: Buffer;
+  scopes: ReadonlySet<GatewayScope> | "all";
+}
+
+function grantsOf({ token, tokens }: GatewayOptions): Grant[] {
+  // No grants would mean no token is asked for, which an empty list cannot have meant.
+  if (tokens?.length === 0) throw new StreamdError("tokens must not be empty; leave it out for a gateway without them");
+  if (token === "") throw new StreamdError("token must not be empty; leave it out for a gateway without one");
+  const grants: Grant[] = token === undefined ? [] : [{ digest: digest(token), scopes: "all" }];
+  for (const { name, token: scoped, scopes } of tokens ?? []) {
+    if (typeof scoped !== "string" || scoped === "") throw new StreamdError(`token ${JSON.stringify(name)} must not be empty`);
+    if (scopes.length === 0 || scopes.some((scope) => !GATEWAY_SCOPES.includes(scope))) {
+      throw new StreamdError(`token ${JSON.stringify(name)} needs scopes from ${GATEWAY_SCOPES.join(", ")}`);
+    }
+    const hashed = digest(scoped);
+    if (grants.some((grant) => grant.digest.equals(hashed))) throw new StreamdError(`token ${JSON.stringify(name)} is given twice`);
+    grants.push({ digest: hashed, scopes: new Set(scopes) });
+  }
+  return grants;
+}
+
+/** The scope a path needs, or `undefined` for one only the full token opens. */
+function scopeOf(path: string): GatewayScope | undefined {
+  if (path === "/v1/events" || path === "/v1/ws") return "streams";
+  if (path === "/v1/fetch" || path === "/v1/head" || path === "/v1/earliest") return "fetch";
+  return path === "/v1/webhooks" || path.startsWith("/v1/webhooks/") ? "webhooks" : undefined;
 }
 
 /**
@@ -205,6 +268,14 @@ function resume(topics: Topics, descriptor: EventDescriptor, lastEventId: string
  * clients follow it, served as Server-Sent Events and WebSocket streams.
  */
 export function createGateway(options: GatewayOptions): Gateway {
+  // Checked before anything starts, since a caller refused here has no gateway to close.
+  const grants = grantsOf(options);
+  for (const name of ["maxTopics", "maxConnections", "buffer", "maxUpstreamRequests", "requestTimeout"] as const) {
+    const value = options[name];
+    if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
+      throw new StreamdError(`${name} must be a positive integer: ${value}`);
+    }
+  }
   const topics = new Topics({
     client: options.client,
     maxTopics: options.maxTopics ?? 32,
@@ -213,13 +284,8 @@ export function createGateway(options: GatewayOptions): Gateway {
     pollInterval: options.pollInterval,
     batchSize: options.batchSize,
     onError: options.onError,
+    ...(options.history !== undefined && { history: new TopicHistory(options.history) }),
   });
-  for (const name of ["maxTopics", "maxConnections", "buffer", "maxUpstreamRequests", "requestTimeout"] as const) {
-    const value = options[name];
-    if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
-      throw new StreamdError(`${name} must be a positive integer: ${value}`);
-    }
-  }
   const requestTimeout = options.requestTimeout ?? 30_000;
   const limited = options.adapter === undefined
     ? undefined
@@ -237,7 +303,6 @@ export function createGateway(options: GatewayOptions): Gateway {
   const maxConnections = options.maxConnections ?? 1000;
   const maxQueuedBytes = options.maxQueuedBytes ?? 1024 * 1024;
   const allowed = new Set(options.allowOrigins ?? []);
-  const token = options.token === undefined ? undefined : digest(options.token);
   const connections = new Set<Connection>();
   /** WebSockets upgraded and not yet open, counted against `maxConnections` too. */
   let upgrading = 0;
@@ -252,12 +317,20 @@ export function createGateway(options: GatewayOptions): Gateway {
     return allowed.has(origin) ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
   }
 
-  function authorized(request: Request, url: URL): boolean {
+  /** `undefined` when the request may go on, else the status refusing it. */
+  function refusal(request: Request, url: URL): 401 | 403 | undefined {
     // With no token the gateway trusts loopback, so a page that rebinds its own name to 127.0.0.1 is refused.
-    if (token === undefined) return LOOPBACK_HOST.test(request.headers.get("host") ?? url.host);
+    if (grants.length === 0) return LOOPBACK_HOST.test(request.headers.get("host") ?? url.host) ? undefined : 401;
     const header = request.headers.get("authorization");
     const given = header?.startsWith("Bearer ") ? header.slice(7) : url.searchParams.get("access_token");
-    return given !== null && given !== undefined && timingSafeEqual(digest(given), token);
+    if (given === null || given === undefined) return 401;
+    const hashed = digest(given);
+    let scopes: Grant["scopes"] | undefined;
+    // Every grant is compared, so timing does not say which matched.
+    for (const grant of grants) if (timingSafeEqual(hashed, grant.digest)) scopes = grant.scopes;
+    if (scopes === undefined) return 401;
+    const needed = scopeOf(url.pathname);
+    return scopes === "all" || (needed !== undefined && scopes.has(needed)) ? undefined : 403;
   }
 
   function reserve(): void {
@@ -270,7 +343,9 @@ export function createGateway(options: GatewayOptions): Gateway {
     reserve();
     const descriptor = descriptorParam(url);
     const lastEventId = request.headers.get("last-event-id") ?? url.searchParams.get("lastEventId");
-    const { topic, backlog } = resume(topics, descriptor, lastEventId);
+    const { topic, start } = resume(topics, descriptor, lastEventId);
+    /** The last entry written; while it trails the topic the stream is read from the topic at its client's pace. */
+    let sent = start;
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     let open = true;
     const close = (reason?: Error) => {
@@ -288,25 +363,56 @@ export function createGateway(options: GatewayOptions): Gateway {
       }
     };
     const write = (text: string) => {
-      if (!open) return;
-      controller.enqueue(encoder.encode(text));
+      if (open) controller.enqueue(encoder.encode(text));
+    };
+    const writeEntries = (entries: readonly Entry[]) => {
+      // Moved first: enqueueing can call pull at once, which would read these again.
+      sent = entries.at(-1)!.seq;
+      write(entries.map((entry) => sseEntry(topic, entry)).join(""));
+    };
+    const catchUp = () => {
+      if (!open || sent >= topic.seq) return;
+      try {
+        const entries = topic.read(sent, BACKLOG_PAGE);
+        if (entries === undefined) close(new Error("The rest is no longer held"));
+        else writeEntries(entries);
+      } catch {
+        close(new Error("The rest could not be read; resume from the last id"));
+      }
+    };
+    const dropIfSlow = () => {
       // A client this far behind is dropped rather than buffered without bound; it resumes from the topic.
-      if ((controller.desiredSize ?? 0) < 0) close(new Error("Too slow; resume from the last id"));
+      if (open && (controller.desiredSize ?? 0) < 0) close(new Error("Too slow; resume from the last id"));
     };
     const subscriber: Subscriber = {
-      deliver: (entries) => write(entries.map((entry) => sseEntry(topic, entry)).join("")),
+      deliver: (entries) => {
+        // One still catching up reads these from the topic when it gets there.
+        if (sent !== entries[0]!.seq - 1) return;
+        writeEntries(entries);
+        dropIfSlow();
+      },
       end: (message) => {
+        const rest = unsent(topic, sent);
+        if (rest.length > 0) writeEntries(rest);
         write(`event: end\ndata: ${JSON.stringify({ message })}\n\n`);
         close();
       },
     };
     const connection: Connection = { transport: "sse", close: () => close() };
-    const ping = () => write(": keepalive\n\n");
+    const ping = () => {
+      // A stream catching up has data queued already.
+      if (sent < topic.seq) return;
+      write(": keepalive\n\n");
+      dropIfSlow();
+    };
     const body = new ReadableStream<Uint8Array>(
       {
         start(c) {
           controller = c;
+          // An id with no data sets EventSource's last id, so a client that saw no event still resumes.
+          write(`id: ${topic.id(start)}\n\n`);
         },
+        pull: catchUp,
         cancel: () => close(),
       },
       new ByteLengthQueuingStrategy({ highWaterMark: maxQueuedBytes }),
@@ -315,9 +421,6 @@ export function createGateway(options: GatewayOptions): Gateway {
     keepAlive.add(ping);
     topics.join(topic, subscriber);
     request.signal.addEventListener("abort", () => close(), { once: true });
-    // An id with no data sets EventSource's last id, so a client that saw no event still resumes.
-    write(`id: ${topic.id(backlog[0] === undefined ? topic.seq : backlog[0].seq - 1)}\n\n`);
-    if (backlog.length > 0) subscriber.deliver(backlog);
     return new Response(body, {
       headers: {
         "content-type": "text/event-stream",
@@ -342,8 +445,8 @@ export function createGateway(options: GatewayOptions): Gateway {
     if (!originAllowed(request)) return json({ error: { name: "StreamdError", message: "Origin not allowed" } }, 403);
     if (server === undefined) return json({ error: { name: "Error", message: "WebSockets need Bun.serve" } }, 501);
     reserve();
-    const { topic, backlog } = resume(topics, descriptorParam(url), url.searchParams.get("lastEventId"));
-    const after = topic.id(backlog[0] === undefined ? topic.seq : backlog[0].seq - 1);
+    const { topic, start } = resume(topics, descriptorParam(url), url.searchParams.get("lastEventId"));
+    const after = topic.id(start);
     upgrading++;
     if (server.upgrade(request, { data: { topic, after } })) return undefined;
     upgrading--;
@@ -354,21 +457,47 @@ export function createGateway(options: GatewayOptions): Gateway {
     open(ws) {
       upgrading--;
       const { topic } = ws.data;
-      const backlog = topic.after(ws.data.after);
-      if (topics.get(topic.descriptor) !== topic || backlog === undefined) {
+      const start = topic.position(ws.data.after);
+      if (topics.get(topic.descriptor) !== topic || start === undefined) {
         ws.close(4410, "Resume point no longer held; start the stream again");
         return;
       }
-      const send = (text: string) => {
-        // As for SSE: a client this far behind is dropped, to resume from the topic. A send Bun
-        // dropped (0) past its own backpressure limit would leave a gap, so it closes too.
-        if (ws.send(text) === 0 || ws.getBufferedAmount() > maxQueuedBytes) ws.close(1013, "Too slow; resume from the last id");
+      let sent = start;
+      // A send Bun dropped (0) past its own backpressure limit would leave a gap, so the socket closes.
+      const send = (entry: Entry): boolean => {
+        if (ws.send(`{"id":"${topic.id(entry.seq)}","event":${entry.line}}`) === 0) {
+          ws.close(1013, "Too slow; resume from the last id");
+          return false;
+        }
+        sent = entry.seq;
+        return true;
       };
+      const catchUp = () => {
+        while (ws.readyState === 1 && sent < topic.seq) {
+          let entries: Entry[] | undefined;
+          try {
+            entries = topic.read(sent, BACKLOG_PAGE);
+          } catch {
+            return void ws.close(1011, "The rest could not be read; resume from the last id");
+          }
+          if (entries === undefined) return void ws.close(4410, "The rest is no longer held");
+          for (const entry of entries) {
+            // Whatever is queued now brings a drain, which carries on from here.
+            if (ws.getBufferedAmount() > maxQueuedBytes / 2 || !send(entry)) return;
+          }
+        }
+      };
+      ws.data.drain = catchUp;
       const subscriber: Subscriber = {
         deliver: (entries) => {
-          for (const entry of entries) send(`{"id":"${topic.id(entry.seq)}","event":${entry.line}}`);
+          // One still catching up reads these from the topic when it gets there.
+          if (sent !== entries[0]!.seq - 1) return;
+          for (const entry of entries) if (!send(entry)) return;
+          // As for SSE: a client this far behind is dropped, to resume from the topic.
+          if (ws.getBufferedAmount() > maxQueuedBytes) ws.close(1013, "Too slow; resume from the last id");
         },
         end: (message) => {
+          for (const entry of unsent(topic, sent)) if (!send(entry)) return;
           ws.send(JSON.stringify({ end: message }));
           ws.close(1011, "Topic ended");
         },
@@ -381,9 +510,12 @@ export function createGateway(options: GatewayOptions): Gateway {
       connections.add(connection);
       topics.join(topic, subscriber);
       ws.send(JSON.stringify({ id: ws.data.after }));
-      if (backlog.length > 0) subscriber.deliver(backlog);
+      catchUp();
     },
     message() {},
+    drain(ws) {
+      ws.data.drain?.();
+    },
     close(ws) {
       ws.data.close?.();
     },
@@ -392,24 +524,27 @@ export function createGateway(options: GatewayOptions): Gateway {
   /**
    * A page for `GatewayAdapter`. Topic pages carry `t:<id>` cursors and
    * upstream pages `u:<cursor>`, so each walk stays on the source it began on.
+   * A `durable` walk never begins on a topic, whose cursors end with it.
    */
-  async function fetchPage(descriptor: EventDescriptor, options: FetchOptions): Promise<Response> {
+  async function fetchPage(descriptor: EventDescriptor, options: FetchOptions, durable: boolean): Promise<Response> {
     const { cursor } = options;
-    if (live(options)) {
+    if (live(options) && !durable) {
       const topic = topics.open(descriptor);
       topics.touch(topic);
       return json({ events: [], nextCursor: `t:${topic.id(topic.seq)}`, hasMore: false });
     }
     if (cursor?.startsWith("t:")) {
-      const topic = topics.get(descriptor);
-      const entries = topic?.after(cursor.slice(2));
-      if (topic === undefined || entries === undefined) {
+      const topic = topics.reopen(descriptor);
+      const start = topic?.position(cursor.slice(2));
+      const page = start === undefined ? undefined : topic!.read(start, options.limit ?? DEFAULT_LIMIT);
+      if (topic === undefined || page === undefined) {
         throw new StreamdNetworkError("This topic cursor is no longer held; start the walk again", 410);
       }
       topics.touch(topic);
-      const page = entries.slice(0, options.limit ?? DEFAULT_LIMIT);
+      const failure = page.length === 0 ? topics.failure(topic) : undefined;
+      if (failure !== undefined) throw new StreamdNetworkError(`This topic stopped and is being tried again: ${failure}`, 503);
       const next = page.length === 0 ? cursor : `t:${topic.id(page.at(-1)!.seq)}`;
-      const body = `{"events":[${page.map((e) => e.line).join(",")}],"nextCursor":${JSON.stringify(next)},"hasMore":${entries.length > page.length}}`;
+      const body = `{"events":[${page.map((e) => e.line).join(",")}],"nextCursor":${JSON.stringify(next)},"hasMore":${(page.at(-1)?.seq ?? topic.seq) < topic.seq}}`;
       return new Response(body, { headers: { "content-type": "application/json" } });
     }
     if (cursor !== undefined && !cursor.startsWith("u:")) throw new StreamdError("Not a gateway cursor");
@@ -435,7 +570,7 @@ export function createGateway(options: GatewayOptions): Gateway {
     }
     if (webhooks !== undefined && url.pathname.startsWith("/v1/webhooks")) return webhookRoute(webhooks, request, url);
     if (request.method === "POST") {
-      if (url.pathname === "/v1/fetch") return readBody(request).then(({ descriptor, options }) => fetchPage(descriptor, options));
+      if (url.pathname === "/v1/fetch") return readBody(request).then(({ descriptor, options, durable }) => fetchPage(descriptor, options, durable));
       if (url.pathname === "/v1/head") return version(request, "getHeadVersion");
       if (url.pathname === "/v1/earliest") return version(request, "getEarliestVersion");
     }
@@ -444,7 +579,7 @@ export function createGateway(options: GatewayOptions): Gateway {
 
   async function webhookRoute(hooks: Webhooks, request: Request, url: URL): Promise<Response> {
     // Without a token, any page the operator visits can reach a loopback gateway, so browsers are kept off it.
-    if (token === undefined && request.headers.get("origin") !== null) {
+    if (grants.length === 0 && request.headers.get("origin") !== null) {
       return json({ error: { name: "StreamdError", message: "Webhooks are not served to browsers without a token" } }, 403);
     }
     if (url.pathname === "/v1/webhooks") {
@@ -457,8 +592,10 @@ export function createGateway(options: GatewayOptions): Gateway {
     if (id === undefined) return notFound();
     if (match![2] !== undefined) {
       if (request.method !== "POST") return notFound();
-      const resumed = hooks.resume(id);
-      return resumed === undefined ? notFound() : json(resumed);
+      // The body is optional on rotate, but one that is there is read or refused, never ignored: it may shorten the grace period.
+      const bare = request.body === null || request.headers.get("content-length") === "0";
+      const changed = match![2] === "resume" ? hooks.resume(id) : hooks.rotate(id, bare ? {} : await readJson(request));
+      return changed === undefined ? notFound() : json(changed);
     }
     if (request.method === "GET") {
       const found = hooks.get(id);
@@ -498,7 +635,10 @@ export function createGateway(options: GatewayOptions): Gateway {
       }
       const url = new URL(request.url);
       let response: Response | undefined;
-      if (!authorized(request, url)) {
+      const refused = refusal(request, url);
+      if (refused === 403) {
+        response = json({ error: { name: "StreamdError", message: "This token does not open this route" } }, 403);
+      } else if (refused === 401) {
         response = json({ error: { name: "StreamdError", message: "Unauthorized" } }, 401, { "www-authenticate": "Bearer" });
       } else {
         try {

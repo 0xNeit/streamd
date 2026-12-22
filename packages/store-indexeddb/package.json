@@ -1,7 +1,7 @@
 {
   "name": "@streamd/store-indexeddb",
   "version": "0.1.0",
-  "description": "Keep streamd's settled pages in the browser's IndexedDB, through CachingAdapter",
+  "description": "Keep streamd's settled pages and followed events in the browser's IndexedDB",
   "type": "module",
   "exports": {
     ".": {
@@ -29,5 +29,8 @@
   "dependencies": {
     "@streamd/core": "workspace:*"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "fake-indexeddb": "^6.2.9"
+  }
 }

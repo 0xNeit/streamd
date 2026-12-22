@@ -5,6 +5,8 @@ import type { EventDescriptor, ModuleEventDescriptor, MoveEventType } from "@str
 import { FILTER_OPTIONS, parseDecode, parseFilter } from "./filter.js";
 import { parseKafkaUrl } from "./kafka.js";
 import type { CliFilter, FilterFlags } from "./filter.js";
+import { VIEW_OPTIONS, parseView } from "./view.js";
+import type { CliView, ViewFlags } from "./view.js";
 
 export type Network = "mainnet" | "testnet" | "devnet" | "movement-mainnet" | "movement-testnet";
 
@@ -24,6 +26,14 @@ export interface Endpoint {
   apiKey?: string;
   /** `--stats`: print request counts per source to stderr; only on commands that read through the adapter. */
   stats?: true;
+  /** `--replay`: a recording file every read is answered from, with no node; Aptos only. */
+  replay?: string;
+  /** `--gateway`: read through a streamd gateway, which has a node of its own; never printed. */
+  gateway?: string;
+  /** The gateway's token; never printed, and set only with `gateway`. */
+  token?: string;
+  /** With `gateway`, the command saves its cursor, so it must outlive the gateway. */
+  durable?: true;
 }
 
 /** Where events come from: shared by `tail` and `forward`. */
@@ -39,7 +49,22 @@ export interface SourceOptions extends Endpoint {
   decode?: string[];
 }
 
-export interface TailOptions extends SourceOptions {
+/** `--with-names`: adds each sender's primary name; never set where the chain serves none, or with `replay`. */
+interface NameLookup {
+  withNames?: true;
+}
+
+/** `--by-transaction`: every descriptor to group, the command's own first and one per `--and`. */
+interface Grouping {
+  byTransaction?: readonly EventDescriptor[];
+}
+
+/** `--view`; Aptos only. */
+interface ViewRead {
+  view?: CliView;
+}
+
+export interface TailOptions extends SourceOptions, NameLookup, ViewRead, Grouping {
   limit?: number;
   cursorFile?: string;
   format?: "json" | "pretty";
@@ -73,6 +98,8 @@ export interface ForwardOptions extends SourceOptions {
   toVersion?: bigint;
   /** Most events per POST. */
   batchSize?: number;
+  /** Chain time over delivery time for a `toVersion` range; without it, as fast as possible. */
+  replaySpeed?: number;
 }
 
 export interface AlertOptions extends Endpoint {
@@ -90,6 +117,15 @@ export interface AlertOptions extends Endpoint {
   fromVersion?: bigint;
   fromTime?: bigint;
   pollInterval?: number;
+}
+
+/** `alert --dry-run`: the same rules over a closed range, printed rather than sent. */
+export interface BacktestOptions extends Endpoint {
+  rules: string;
+  /** The parser sets exactly one of this and `fromTime`. */
+  fromVersion?: bigint;
+  fromTime?: bigint;
+  toVersion: bigint | "head";
 }
 
 export interface StoreOptions extends SourceOptions {
@@ -118,6 +154,20 @@ export interface StoreRecordsOptions extends Endpoint {
   name?: string;
   fromVersion?: bigint;
   pollInterval?: number;
+}
+
+/** `store --tables`: every event struct of some modules into typed tables, one per struct. */
+export interface StoreTablesOptions extends Endpoint {
+  tables: ModuleRef[];
+  /** SQLite file to write; the parser sets exactly one of this and `postgres`. */
+  db?: string;
+  /** Postgres URL to write to; may carry a password, so never printed as given. */
+  postgres?: string;
+  /** Name its cursor is saved under; derived from the network, targets and filter when unset. */
+  name?: string;
+  fromVersion?: bigint;
+  pollInterval?: number;
+  filter?: CliFilter;
 }
 
 /** `store stats`, `store prune` or `store cursors`: upkeep of a database `store` writes. */
@@ -153,7 +203,7 @@ export interface ExplainCommandOptions extends Endpoint {
   timeout?: number;
 }
 
-export interface QueryOptions extends Endpoint {
+export interface QueryOptions extends Endpoint, NameLookup, ViewRead, Grouping {
   descriptor: EventDescriptor;
   /** Exactly one of `fromVersion` and `fromTime` is set. */
   fromVersion?: bigint;
@@ -166,6 +216,21 @@ export interface QueryOptions extends Endpoint {
   decode?: string[];
   /** `--cache`: a SQLite file of final pages; never set with `chain: "sui"`. */
   cache?: string;
+}
+
+/** `count`: a closed range folded into totals. */
+export interface CountOptions extends Endpoint {
+  descriptor: EventDescriptor;
+  /** Exactly one of `fromVersion` and `fromTime` is set. */
+  fromVersion?: bigint;
+  fromTime?: bigint;
+  toVersion: bigint | "head";
+  filter?: CliFilter;
+  decode?: string[];
+  /** Dotted path of the integer field to total. */
+  sum?: string;
+  /** Dotted path of the field whose values split the totals. */
+  groupBy?: string;
 }
 
 /** A record command's walk: bounded when `toVersion` is set, otherwise followed. */
@@ -183,7 +248,7 @@ export interface RecordWalkOptions extends Endpoint {
 }
 
 /** Bounded through `iterateTransfers` or `getTransfers`; followed through `transfers`. */
-export interface TransfersOptions extends RecordWalkOptions {
+export interface TransfersOptions extends RecordWalkOptions, NameLookup, ViewRead {
   /** An asset as the chain's client takes it; validated there. */
   asset?: string;
   /** An address or name; validated and resolved by the chain's client. */
@@ -208,6 +273,13 @@ export interface SalesCommandOptions extends RecordWalkOptions {
 /** Aptos only; the address or name is validated by the client. */
 export interface UpgradesCommandOptions extends RecordWalkOptions {
   address: string;
+}
+
+/** Aptos only; the object is a long-form address, listed through the Indexer. */
+export interface ProvenanceCommandOptions extends RecordWalkOptions {
+  object: string;
+  /** `--indexer`: the Indexer's GraphQL URL (default: the network's). */
+  indexer?: string;
 }
 
 /** Aptos only, read over the Indexer route; the address or name is validated by the client. */
@@ -264,6 +336,14 @@ export interface PositionsCommandOptions extends Endpoint {
   secret?: string;
 }
 
+/** `proposals`, `stake-pools` and `multisig`: Aptos only. */
+export type MonitorCommandOptions = Endpoint & {
+  /** Proposals and stake pools fold from it; a multisig reads its state at the version before. */
+  fromVersion?: bigint;
+  /** Change lines to print before exiting; the opening lines are not counted. */
+  limit?: number;
+} & ({ command: "proposals" } | { command: "stake-pools" } | { command: "multisig"; address: string });
+
 /** Named apart from core's `BalancesOptions`, which the runner builds from it. */
 export interface BalancesCommandOptions extends Endpoint {
   /** An address or name; validated and resolved by the chain's client. */
@@ -276,7 +356,7 @@ export interface BalancesCommandOptions extends Endpoint {
 }
 
 /** Several `account` walks through `watch`; each address is in long form. */
-export interface WatchCommandOptions extends Endpoint {
+export interface WatchCommandOptions extends Endpoint, NameLookup, ViewRead {
   /** Non-empty. */
   addresses: string[];
   fromVersion?: bigint;
@@ -349,6 +429,14 @@ export interface CompareOptions extends Endpoint {
   limit?: number;
 }
 
+export interface ConformanceOptions extends Endpoint {
+  descriptor: EventDescriptor;
+  fromVersion?: bigint;
+  maxPages?: number;
+  /** Page size. */
+  limit?: number;
+}
+
 /** Node 0 is `nodeUrl` and takes the API key; the others are `extraNodeUrls`, compared with it. */
 export interface MonitorOptions extends Endpoint {
   /** What each round compares; FeeStatement on Aptos when no descriptor is given. */
@@ -371,8 +459,14 @@ export interface MonitorOptions extends Endpoint {
 /** `streamd serve`: the gateway's bind address, access and limits. */
 export interface ServeOptions extends Endpoint {
   listen: { host: string; port: number };
-  /** Required unless `listen.host` is loopback. */
+  /** Saved `tail` output every read is answered from, with no node; never with node flags or `webhooks`. */
+  fromFile?: string;
+  /** A SQLite file keeping each topic's events across restarts; never with `fromFile`. */
+  db?: string;
+  /** Opens every route. It or `tokenFile` is required unless `listen.host` is loopback. */
   token?: string;
+  /** A JSON file of tokens limited to some routes. */
+  tokenFile?: string;
   allowOrigins?: string[];
   pollInterval?: number;
   maxTopics?: number;
@@ -401,6 +495,8 @@ export interface CodegenOptions extends Endpoint {
   arbitraries?: boolean;
   /** Also write a table spec per event type and its DDL in this SQL dialect. */
   sql?: "sqlite" | "postgres";
+  /** Write a JSON Schema document instead of TypeScript; never with the three above. */
+  jsonSchema?: true;
   /** Compare with `out` instead of writing it; set only with `out`. */
   check?: boolean;
   /** Keep `out` current as publishes land; set only with `out`, never with `check` or Sui. */
@@ -412,8 +508,11 @@ export type ParsedCommand =
   | { command: "tail"; options: TailOptions }
   | { command: "forward"; options: ForwardOptions }
   | { command: "alert"; options: AlertOptions }
+  | { command: "backtest"; options: BacktestOptions }
+  | { command: "count"; options: CountOptions }
   | { command: "store"; options: StoreOptions }
   | { command: "store-records"; options: StoreRecordsOptions }
+  | { command: "store-tables"; options: StoreTablesOptions }
   | { command: "store-admin"; options: StoreAdminOptions }
   | { command: "check"; options: CheckOptions }
   | { command: "record"; options: RecordOptions }
@@ -428,6 +527,8 @@ export type ParsedCommand =
   | { command: "trace"; options: TraceCommandOptions }
   | { command: "holders"; options: HoldersCommandOptions }
   | { command: "positions"; options: PositionsCommandOptions }
+  | { command: "monitor-state"; options: MonitorCommandOptions }
+  | { command: "provenance"; options: ProvenanceCommandOptions }
   | { command: "balances"; options: BalancesCommandOptions }
   | { command: "watch"; options: WatchCommandOptions }
   | { command: "inspect"; options: InspectOptions }
@@ -436,6 +537,7 @@ export type ParsedCommand =
   | { command: "codegen"; options: CodegenOptions }
   | { command: "coverage"; options: CoverageOptions }
   | { command: "compare"; options: CompareOptions }
+  | { command: "conformance"; options: ConformanceOptions }
   | { command: "monitor"; options: MonitorOptions }
   | { command: "serve"; options: ServeOptions };
 
@@ -478,9 +580,29 @@ const SOURCE_OPTIONS = {
   help: { type: "boolean", short: "h" },
 } as const;
 
+const GROUP_OPTIONS = { "by-transaction": { type: "boolean" } } as const;
+const GATEWAY_OPTIONS = { gateway: { type: "string" }, token: { type: "string" } } as const;
+const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
 
+const COUNT_OPTIONS = {
+  ...DESCRIPTOR_OPTIONS,
+  ...FILTER_OPTIONS,
+  ...READ_OPTIONS,
+  ...FROM_TIME,
+  "from-version": { type: "string" },
+  "to-version": { type: "string" },
+  sum: { type: "string" },
+  "group-by": { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
 const TAIL_OPTIONS = {
+  ...GATEWAY_OPTIONS,
+  ...GROUP_OPTIONS,
+  ...VIEW_OPTIONS,
+  ...WITH_NAMES,
+  replay: { type: "string" },
   ...SOURCE_OPTIONS,
   ...FROM_TIME,
   limit: { type: "string" },
@@ -498,11 +620,13 @@ const DELIVERY_OPTIONS = {
 } as const;
 
 const FORWARD_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...SOURCE_OPTIONS,
   ...FROM_TIME,
   ...DELIVERY_OPTIONS,
   "to-version": { type: "string" },
   "batch-size": { type: "string" },
+  "replay-speed": { type: "string" },
   stream: { type: "string" },
   subject: { type: "string" },
   topic: { type: "string" },
@@ -513,17 +637,21 @@ const ALERT_OPTIONS = {
   ...FROM_TIME,
   ...DELIVERY_OPTIONS,
   rules: { type: "string" },
+  "dry-run": { type: "boolean" },
   "from-version": { type: "string" },
+  "to-version": { type: "string" },
   "poll-interval": { type: "string" },
   help: { type: "boolean", short: "h" },
 } as const;
 
 const STORE_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...SOURCE_OPTIONS,
   db: { type: "string" },
   postgres: { type: "string" },
   name: { type: "string" },
   records: { type: "string" },
+  tables: { type: "string", multiple: true },
   asset: { type: "string" },
   protocol: { type: "string", multiple: true },
   marketplace: { type: "string", multiple: true },
@@ -564,11 +692,25 @@ const COMPARE_OPTIONS = {
   help: { type: "boolean", short: "h" },
 } as const;
 
+const CONFORMANCE_OPTIONS = {
+  ...DESCRIPTOR_OPTIONS,
+  ...ENDPOINT_OPTIONS,
+  gateway: { type: "string" },
+  token: { type: "string" },
+  "from-version": { type: "string" },
+  "max-pages": { type: "string" },
+  limit: { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
 /** The widest range `compare` walks, so one command stays a bounded job. */
 export const MAX_COMPARE_RANGE = 100_000n;
 
 const SERVE_OPTIONS = {
   ...READ_OPTIONS,
+  "from-file": { type: "string" },
+  "token-file": { type: "string" },
+  db: { type: "string" },
   listen: { type: "string" },
   token: { type: "string" },
   "allow-origin": { type: "string", multiple: true },
@@ -610,6 +752,11 @@ const RECORD_OPTIONS = {
 } as const;
 
 const QUERY_OPTIONS = {
+  ...GATEWAY_OPTIONS,
+  ...GROUP_OPTIONS,
+  ...VIEW_OPTIONS,
+  ...WITH_NAMES,
+  replay: { type: "string" },
   ...FROM_TIME,
   ...FILTER_OPTIONS,
   ...DESCRIPTOR_OPTIONS,
@@ -635,6 +782,9 @@ const WALK_OPTIONS = {
 } as const;
 
 const TRANSFERS_OPTIONS = {
+  ...VIEW_OPTIONS,
+  ...WITH_NAMES,
+  replay: { type: "string" },
   ...READ_OPTIONS,
   ...WALK_OPTIONS,
   asset: { type: "string" },
@@ -669,6 +819,13 @@ const ACTIVITY_OPTIONS = {
   ...READ_OPTIONS,
   ...WALK_OPTIONS,
   "with-asset-info": { type: "boolean" },
+  indexer: { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
+const PROVENANCE_OPTIONS = {
+  ...READ_OPTIONS,
+  ...WALK_OPTIONS,
   indexer: { type: "string" },
   help: { type: "boolean", short: "h" },
 } as const;
@@ -714,6 +871,13 @@ const POSITIONS_OPTIONS = {
   help: { type: "boolean", short: "h" },
 } as const;
 
+const MONITOR_STATE_OPTIONS = {
+  ...READ_OPTIONS,
+  "from-version": { type: "string" },
+  limit: { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
 const BALANCES_OPTIONS = {
   ...READ_OPTIONS,
   asset: { type: "string", multiple: true },
@@ -723,6 +887,9 @@ const BALANCES_OPTIONS = {
 } as const;
 
 const WATCH_OPTIONS = {
+  ...GATEWAY_OPTIONS,
+  ...VIEW_OPTIONS,
+  ...WITH_NAMES,
   ...READ_OPTIONS,
   ...FILTER_OPTIONS,
   ...FROM_TIME,
@@ -751,6 +918,7 @@ const HANDLES_OPTIONS = {
 } as const;
 
 const TX_OPTIONS = {
+  replay: { type: "string" },
   ...READ_OPTIONS,
   timeout: { type: "string" },
   help: { type: "boolean", short: "h" },
@@ -776,6 +944,7 @@ const CODEGEN_OPTIONS = {
   out: { type: "string" },
   validators: { type: "boolean" },
   arbitraries: { type: "boolean" },
+  "json-schema": { type: "boolean" },
   sql: { type: "string" },
   check: { type: "boolean" },
   watch: { type: "boolean" },
@@ -806,11 +975,14 @@ export const USAGE = `Usage:
   streamd forward --to redis://<host> --stream <key> [options] <eventType>...
   streamd forward --to nats://<host> --subject <name> [options] <eventType>...
   streamd forward --to kafka://<host> --topic <name> [options] <eventType>...
+  streamd count <event-type>... (--from-version <n> | --from-time <t>) [--sum <path>] [--group-by <path>] [options]
   streamd alert --rules <file> --to <url> [options]
+  streamd alert --rules <file> --dry-run (--from-version <n> | --from-time <t>) [options]
   streamd store --db <file> [options] <eventType>...
   streamd store --db <file> --account <address> [...]
   streamd store --postgres <url> [options] <eventType>...
   streamd store (--db <file> | --postgres <url>) --records <transfers|swaps|sales> [options]
+  streamd store (--db <file> | --postgres <url>) --tables <address>[::<module>]... [options]
   streamd store stats (--db <file> | --postgres <url>) [--by-type]
   streamd store prune (--db <file> | --postgres <url>) --before <version> [--yes]
   streamd store cursors (--db <file> | --postgres <url>) [--delete <name>]
@@ -822,9 +994,13 @@ export const USAGE = `Usage:
   streamd sales [--marketplace <name>]... [--token <token>] [--to-version <n | head>] [options]
   streamd activity <address | name> [--to-version <n | head>] [--indexer <url>] [options]
   streamd upgrades <address | name> [--to-version <n | head>] [options]
+  streamd provenance <object> [--to-version <n | head>] [--indexer <url>] [options]
   streamd trace <address | name> [--hops <n>] [--format <json|dot>] [--indexer <url>] [options]
   streamd holders <asset> --at <version> [--verify <none|supply|stores>] [--format <json|csv>] [options]
   streamd positions <aave|echelon> [--account <address>]... [--threshold <d>] [--to <url>] [options]
+  streamd proposals [--from-version <n>] [--limit <n>] [options]
+  streamd stake-pools [--from-version <n>] [--limit <n>] [options]
+  streamd multisig <address> [--from-version <n>] [--limit <n>] [options]
   streamd balances <address | name> [--asset <asset>]... [options]
   streamd watch <address>... [--cursor-file <path>] [options]
   streamd inspect <address> --resource <type> --from-version <n> [--to-version <n | head>] [options]
@@ -833,9 +1009,11 @@ export const USAGE = `Usage:
   streamd name <name | address>
   streamd check <eventType>...
   streamd record --from-version <n> --to-version <n> [--out <file>] [--cache <file>] <eventType>...
-  streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] (<address> | <address>::<module>)...
+  streamd codegen [--out <file> [--check | --watch]] [--validators] [--arbitraries] [--sql <sqlite|postgres>] [--json-schema] (<address> | <address>::<module>)...
+  streamd conformance [--gateway <url>] [--from-version <n>] [options] <eventType>...
   streamd compare --against <url> --from-version <n> --to-version <n> [options] <eventType>...
   streamd monitor --node-url <url> --node-url <url>... [options] [<eventType>...]
+  streamd serve --from-file <tail.jsonl> [--listen <[host:]port>] [options]
   streamd serve [--listen <[host:]port>] [--token <t>] [--allow-origin <origin>]... [options]
   streamd coverage <package> [--format pretty] -- <command> [<arg>...]
 
@@ -844,11 +1022,14 @@ forward POSTs each batch of matching events to a webhook as a JSON array, or
 adds it to a Redis stream, publishes it to a NATS JetStream subject or produces
 it to a Kafka topic, saving
 its position to a cursor file once the destination acknowledges it.
+count reads a closed range and prints how many events it holds, with --sum a
+field's total, and with --group-by one line per value of a field.
 alert follows the rules in a JSON file, each a descriptor or a transfers, swaps
 or sales record source, a filter, window and
 count, sum or anomaly threshold, and POSTs a signed alert to a webhook the first
 time a window of chain time crosses its threshold or leaves its baseline's
-band, saving each rule's position and open window to a cursor file.
+band, saving each rule's position and open window to a cursor file. With
+--dry-run it prints the alerts a past range would have sent, and sends nothing.
 store follows matching events into a SQLite file, or a Postgres database
 with --postgres, resuming from the cursor saved there when run again.
 store stats, prune and cursors read and tidy such a database: its counts and
@@ -871,12 +1052,18 @@ upgrades prints each package publish at an Aptos address as a JSON line of the
 event structs, entry functions and views it added, changed or removed, and
 exits 1 on one that removed or changed any: following, at once; over a range,
 once it is printed.
+provenance prints one JSON line per transaction that touched an Aptos object (a
+0x4 token or any 0x1::object): its mint, transfer, mutation and burn actions, the
+resources it changed and the token's properties, listed through the Indexer.
 holders prints every fungible store holding an Aptos asset at a past version,
 largest first, as JSON lines or CSV, folded back from the Indexer and checked
 against the chain there, then the snapshot's summary as one JSON line on stderr.
 positions prints each Aave or Echelon lending position on Aptos mainnet as a
 JSON line once read, then again each time a read changes it, and with --to
 POSTs a signed alert to a webhook each time one's health crosses --threshold.
+proposals, stake-pools and multisig print an Aptos governance, stake pool or
+multisig monitor's state as JSON lines once it is ready (every proposal, every
+pool, or the account), then one line each time an event changes one.
 balances prints a wallet's balance of each asset once, then a JSON line each
 time one changes, read at the head every --poll-interval.
 watch follows the transactions each address sent, one walk per address, and
@@ -890,6 +1077,9 @@ name resolves a name to its address, or an address (0x...) to its primary
 name, as one JSON line; name is null when the address has none.
 check says whether each event type can be emitted, and exits 1 if one cannot.
 record runs a bounded query and writes a recording for replayAdapter tests.
+conformance checks a node, or with --gateway a streamd gateway, against the rules
+an event source must keep, printing each as pass, fail or skip and exiting 1 on a
+failure.
 compare reads one range from two nodes and prints what one has that the other
 does not, exiting 1 if they disagree.
 monitor reads every --node-url each --interval and prints one record per round
@@ -916,7 +1106,8 @@ from a funded account, runs the command against it (with STREAMD_NODE_URL,
 STREAMD_FAUCET_URL, STREAMD_PACKAGE_ADDRESS and STREAMD_PUBLISHER_KEY set), then
 prints one JSON line per #[event] struct of the package: whether the run emitted
 it, how often, and the call that first did. It exits 1 if the command failed.
-Every command but handles, inspect, explain, swaps, sales, activity, upgrades, trace, holders, positions and coverage takes --chain sui
+Every command but handles, inspect, explain, swaps, sales, activity, upgrades, provenance, trace, holders,
+positions, proposals, stake-pools, multisig and coverage takes --chain sui
 to read Sui instead of Aptos.
 tail, query, forward, store and watch take --sender, --function and --where, which
 filter after fetching, so --limit counts the events that match; they also take
@@ -936,6 +1127,16 @@ Options:
                          balances: an asset to follow, repeatable (default: APT, or SUI)
                          swaps: only swaps with this asset on either side; trace: only
                          transfers of this asset
+  --by-transaction       tail, query: one line per transaction, with all its matching events
+  --and <descriptor>     with --by-transaction: merge another descriptor, written as event types
+                         or descriptor flags after every other option; repeatable
+  --view <addr::mod::fn> tail, query, watch, transfers: run a view function at each event's version
+                         and add what it returns as state (Aptos only)
+  --arg <arg>            with --view, repeatable in order: field:<path> from the event's data,
+                         sender, or a literal as address:, bool:, u8: to u256:, string: or hex:
+  --type-arg <type>      with --view: a type argument, repeatable in order
+  --with-names           tail, query, watch, transfers: add the sender's primary name as senderName
+                         (Aptos mainnet, or --chain sui)
   --with-asset-info      transfers, activity: add each asset's symbol and decimals
   --protocol <name>      swaps: only this DEX, repeatable: hyperion, thala-clamm, thala-v2,
                          cellana, tapp, liquidswap, pancakeswap or thala-v1
@@ -972,7 +1173,8 @@ Options:
                          gets the API key only when there is no --node-url
   --api-key <key>        fullnode API key, sent as a bearer token (or set ${API_KEY_ENV}, used
                          only on mainnet, testnet and devnet without --node-url)
-  --from-version <n>     start at this version instead of the chain head
+  --from-version <n>     start at this version instead of the chain head; proposals,
+                         stake-pools: fold from it (default: the start of history)
   --from-time <t>        tail, forward, alert, query, watch: start here, as 2h, 7d or an ISO date (UTC)
   --poll-interval <ms>   delay between polls (default: 1000); serve: each topic's
   --sender <address>     only events from transactions one of these signed, repeatable
@@ -987,9 +1189,14 @@ Options:
                          field that is not an unsigned integer is an error: query exits 1,
                          tail, forward, store and watch report it and skip the event
   --limit <n>            tail, transfers, swaps, sales, activity, upgrades, watch: exit after printing n;
-                         balances: after n changes; record, query, inspect: stop after n;
-                         compare: page size; monitor: rounds
+                         balances, proposals, stake-pools, multisig: after n changes;
+                         record, query, inspect: stop after n;
+                         compare, conformance: page size; monitor: rounds
+  --sum <path>           count: also total this integer field of the event's data
+  --group-by <path>      count: one line per value of this field, largest first
   --rules <file>         alert: the rules file (required)
+  --dry-run              alert: print the alerts of a past range up to --to-version (default
+                         head) instead of sending any
   --to <url>             forward, alert: webhook URL (http or https, required); positions:
                          webhook for crossing alerts (optional); forward also
                          takes redis://[user:password@]host[:port][/db] or rediss:// (TLS),
@@ -1019,13 +1226,16 @@ Options:
   --secret <s>           forward, alert, positions: sign each body with HMAC-SHA256 in ${SIGNATURE_HEADER},
                          a Redis entry's signature field or a NATS or Kafka header (or set
                          ${SECRET_ENV}, which keeps it out of ps)
-  --db <file>            store: SQLite file to write (this or --postgres)
+  --db <file>            store: SQLite file to write (this or --postgres); serve: keep each topic's
+                         last 100000 events there, so clients resume across a restart
   --postgres <url>       store: Postgres database to write, postgres://user@host/db; Bun.SQL
                          under Bun, pg under Node (npm i pg); the URL is never printed, and
                          PGPASSWORD keeps the password out of it and out of ps
   --name <name>          store: name its cursor is saved under (default: the network and descriptor)
   --records <kind>       store: follow transfers, swaps or sales records instead of events, with that
                          command's narrowing flags; swaps and sales are Aptos only
+  --tables <target>      store: write every event of a module, or of each module at an address, into one
+                         typed table per event struct, as codegen --sql names them; repeatable
   --by-type              store stats: also count events per type
   --before <version>     store prune: delete events and records below this version
   --yes                  store prune: delete for real (default: report what it would do)
@@ -1042,6 +1252,9 @@ Options:
                          or newest first (default: asc; desc without --limit buffers the
                          range to reverse it)
   --out <file>           codegen, record: write to this file instead of stdout
+  --replay <file>        query, tail, transfers, tx: answer every read from a recording that
+                         record wrote, with no node; a request it does not hold ends the
+                         command with exit 1, naming it
   --cache <file>         query, record: keep settled pages in this SQLite file and read them
                          from it on the next run of the same range (Aptos only)
   --stats                commands that read events (not check, codegen, handles, name or
@@ -1054,6 +1267,7 @@ Options:
   --validators           codegen: also write an is<Type> runtime check per type
   --arbitraries          codegen: also write an arbitrary<Type>(rng) random payload generator
                          per type, a seeded streamdRng and streamdEvent for MemoryAdapter
+  --json-schema          codegen: write a JSON Schema of the events instead of TypeScript
   --sql <dialect>        codegen: also write streamdTables, a table per event type with a
                          column per field, and streamdSchema, its sqlite or postgres DDL;
                          storeTables in @streamd/store-sqlite or -postgres fills them
@@ -1067,7 +1281,13 @@ Options:
                          tx takes a base58 digest, and --handle, --field,
                          --creation-number, --resource and --api-key are refused
   --against <url>        compare: the second node's fullnode URL (required)
-  --max-pages <n>        compare: most pages read from each node (default: 10)
+  --replay-speed <n>     forward: deliver a --to-version range at chain pace times n (1 is real
+                         time, 60 an hour a minute), one delivery per block time
+  --max-pages <n>        compare: most pages read from each node (default: 10); conformance: most
+                         pages walked (default: 3)
+  --gateway <url>        tail, query, forward, store, watch: read through this streamd gateway, not a
+                         node; conformance: the gateway to check. Its token comes from --token
+                         or ${TOKEN_ENV}
   --interval <ms>        monitor: time between rounds, and each node call's timeout
                          (default: 10000)
   --window <duration>    monitor: how far back the window sums reach, as 30s, 5m, 1h or 1d
@@ -1079,8 +1299,12 @@ Options:
                          listens (default: 127.0.0.1:${DEFAULT_SERVE_PORT})
   --token <t>            serve: require it as Authorization: Bearer or ?access_token= (or set
                          ${TOKEN_ENV}); required to listen on a host other than loopback
+  --token-file <file>    serve: JSON { "tokens": [{ "name", "token", "scopes" }] }, each token
+                         opening only its scopes: streams, fetch or webhooks
   --allow-origin <o>     serve: a browser origin given CORS headers and let open WebSockets,
                          repeatable, or * for any
+  --from-file <file>     serve: answer from saved tail output instead of a node, each topic starting at
+                         the beginning of the file
   --max-topics <n>       serve: most descriptors followed at once (default: 32)
   --max-connections <n>  serve: most open streams, SSE and WebSocket (default: 1000)
   --webhooks <file>      serve: enable /v1/webhooks, keeping registered webhooks and their
@@ -1424,9 +1648,33 @@ function source(command: string, values: SourceFlags, positionals: string[]): So
   return withFilter(options, values);
 }
 
+/** The arguments before the first `--and`, and each descriptor's after it. */
+function splitDescriptors(args: string[]): [string[], ...string[][]] {
+  const parts: [string[], ...string[][]] = [[]];
+  for (const arg of args) {
+    if (arg === "--and") parts.push([]);
+    else parts[parts.length - 1]!.push(arg);
+  }
+  return parts;
+}
+
+function withGrouping(command: string, options: Grouping & { descriptor: EventDescriptor; chain?: "sui" }, on: boolean | undefined, more: string[][]): void {
+  if (!on) {
+    if (more.length > 0) throw new UsageError("--and needs --by-transaction, which merges its descriptors");
+    return;
+  }
+  const others = more.map((args) => {
+    // Only descriptor flags are read here, so any other one is refused by name rather than ignored.
+    const { values, positionals } = wrap(() => parseArgs({ args, options: DESCRIPTOR_OPTIONS, allowPositionals: true, strict: true }));
+    return descriptor(`${command} --and`, values, positionals, options.chain === "sui");
+  });
+  options.byTransaction = [options.descriptor, ...others];
+}
+
 function parseTail(args: string[]): ParsedCommand {
+  const [own, ...more] = splitDescriptors(args);
   const { values, positionals } = wrap(() =>
-    parseArgs({ args, options: TAIL_OPTIONS, allowPositionals: true, strict: true }),
+    parseArgs({ args: own, options: TAIL_OPTIONS, allowPositionals: true, strict: true }),
   );
   if (values.help) return { command: "help" };
   const options: TailOptions = source("tail", values, positionals);
@@ -1439,6 +1687,22 @@ function parseTail(args: string[]): ParsedCommand {
       throw new UsageError(`--format must be json or pretty: ${values.format}`);
     }
     options.format = values.format;
+  }
+  if (values.gateway !== undefined && more.length > 0) {
+    // It answers each descriptor from a page read at its own time, so a merge could cut a transaction in two.
+    throw new UsageError("--and cannot be combined with --gateway on tail: a gateway reads each descriptor apart");
+  }
+  // A topic page does not say whether it ends inside a transaction, so grouping reads through the node.
+  withGateway(options, values, options.cursorFile !== undefined || values["by-transaction"] === true);
+  withReplay(options, values);
+  withNames(options, values);
+  withView(options, values);
+  withGrouping("tail", options, values["by-transaction"], more);
+  if (options.byTransaction !== undefined) {
+    if (options.format === "pretty") throw new UsageError("--format pretty cannot be combined with --by-transaction");
+    if (options.byTransaction.length > 1 && options.cursorFile !== undefined) {
+      throw new UsageError("--cursor-file cannot be combined with --and: merged descriptors have no single position");
+    }
   }
   return { command: "tail", options };
 }
@@ -1459,6 +1723,7 @@ function parseForward(args: string[]): ParsedCommand {
     ...source("forward", values, positionals),
     ...delivery("forward", values, DEFAULT_CURSOR_FILE, brokerUrl),
   };
+  withGateway(options, values, true);
   if (kafka) {
     if (values.header !== undefined) throw new UsageError("--header is for webhooks: the Kafka sink sets only its own headers");
     if (values.topic === undefined || values.topic === "") throw new UsageError("--to kafka:// needs --topic <name>");
@@ -1498,6 +1763,17 @@ function parseForward(args: string[]): ParsedCommand {
   }
   const batchSize = integer("batch-size", values["batch-size"], 1, Number.MAX_SAFE_INTEGER);
   if (batchSize !== undefined) options.batchSize = batchSize;
+  const speed = values["replay-speed"];
+  if (speed !== undefined) {
+    if (!/^\d+(\.\d+)?$/.test(speed) || !(Number(speed) > 0) || !Number.isFinite(Number(speed))) {
+      throw new UsageError(`--replay-speed must be a positive number such as 60 or 0.5: ${speed}`);
+    }
+    if (toVersion === undefined) throw new UsageError("--replay-speed needs --to-version: only a past range can be replayed");
+    if (options.descriptor.kind === "handle") {
+      throw new UsageError("--replay-speed cannot be used with an event handle: its events carry no time");
+    }
+    options.replaySpeed = Number(speed);
+  }
   return { command: "forward", options };
 }
 
@@ -1539,11 +1815,58 @@ function webhookFlags(values: DeliveryFlags) {
   return options;
 }
 
+/** A required start and an end that defaults to the head. */
+function closedRange(what: string, values: { "from-time"?: string; "from-version"?: string; "to-version"?: string }) {
+  const fromVersion = version(values["from-version"]);
+  const fromTime = startTime(values);
+  if (fromVersion === undefined && fromTime === undefined) throw new UsageError(`${what} needs --from-version or --from-time`);
+  const toVersion = values["to-version"] === "head" ? ("head" as const) : (version(values["to-version"], "to-version") ?? ("head" as const));
+  if (toVersion !== "head" && fromVersion !== undefined && toVersion < fromVersion) {
+    throw new UsageError("--to-version must not be below --from-version");
+  }
+  return { toVersion, ...(fromVersion !== undefined && { fromVersion }), ...(fromTime !== undefined && { fromTime }) };
+}
+
+function parseCount(args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() => parseArgs({ args, options: COUNT_OPTIONS, allowPositionals: true, strict: true }));
+  if (values.help) return { command: "help" };
+  const sui = chain(values.chain);
+  const options: CountOptions = {
+    descriptor: descriptor("count", values, positionals, sui),
+    ...endpoint(values, sui),
+    ...closedRange("count", values),
+  };
+  for (const [flag, key] of [["sum", "sum"], ["group-by", "groupBy"]] as const) {
+    const path = values[flag];
+    if (path === undefined) continue;
+    if (path.split(".").includes("")) throw new UsageError(`--${flag} must be a dotted path into the event's data: ${JSON.stringify(path)}`);
+    options[key] = path;
+  }
+  withKey(options, values["api-key"]);
+  return { command: "count", options: withFilter(options, values) };
+}
+
+type AlertFlags = ReturnType<typeof parseArgs<{ options: typeof ALERT_OPTIONS }>>["values"];
+
+function parseBacktest(values: AlertFlags, rules: string, sui: boolean): ParsedCommand {
+  const flag = ([...Object.keys(DELIVERY_OPTIONS), "poll-interval"] as (keyof AlertFlags)[]).find((f) => values[f] !== undefined);
+  if (flag !== undefined) throw new UsageError(`--${flag} cannot be combined with --dry-run, which sends and saves nothing`);
+  const options: BacktestOptions = {
+    ...endpoint(values, sui),
+    rules,
+    ...closedRange("--dry-run", values),
+  };
+  withKey(options, values["api-key"]);
+  return { command: "backtest", options };
+}
+
 function parseAlert(args: string[]): ParsedCommand {
   const { values } = wrap(() => parseArgs({ args, options: ALERT_OPTIONS, allowPositionals: false, strict: true }));
   if (values.help) return { command: "help" };
   if (values.rules === undefined || values.rules === "") throw new UsageError("alert needs --rules <file>");
   const sui = chain(values.chain);
+  if (values["dry-run"]) return parseBacktest(values, values.rules, sui);
+  if (values["to-version"] !== undefined) throw new UsageError("--to-version needs --dry-run: alert follows new events");
   const options: AlertOptions = {
     ...endpoint(values, sui),
     rules: values.rules,
@@ -1568,6 +1891,90 @@ function isPostgresUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** `--replay <file>`: every read from a recording, so the flags that name or count a source are refused. */
+function withReplay(options: Endpoint & { cache?: string }, values: { replay?: string; "node-url"?: string[]; archive?: string; stats?: boolean }): void {
+  const file = values.replay;
+  if (file === undefined) return;
+  if (file === "") throw new UsageError("--replay must not be empty");
+  if (options.chain === "sui") throw new UsageError("--replay reads Aptos recordings only: Sui's transfers read the node past the adapter");
+  const clash = values["node-url"] !== undefined ? "node-url" : values.archive !== undefined ? "archive" : options.cache !== undefined ? "cache" : values.stats ? "stats" : undefined;
+  if (clash !== undefined) throw new UsageError(`--${clash} cannot be combined with --replay, which answers every read from the file`);
+  options.replay = file;
+}
+
+interface GatewayFlags {
+  gateway?: string;
+  token?: string;
+  [flag: string]: unknown;
+}
+
+/** The most events a gateway serves per page. */
+const MAX_GATEWAY_PAGE = 1000;
+/** The slowest poll, in ms, that follows a gateway's topic: its backoff must stay inside the topic's minute. */
+const MAX_TOPIC_POLL = 10_000;
+
+/** What a gateway decides for itself or does not serve, and why. */
+const GATEWAY_REFUSES: Record<string, string> = {
+  network: "which has a node of its own",
+  "node-url": "which has a node of its own",
+  "api-key": "which has a node of its own",
+  archive: "which has a node of its own",
+  cache: "which marks no page as settled",
+  stats: "whose own /metrics counts its node",
+  replay: "which would read nothing from it",
+  "from-time": "which serves no block times: use --from-version",
+  "with-names": "which serves no names",
+  view: "which runs no views",
+  records: "which serves events, not records",
+  tables: "which serves no module ABIs",
+};
+
+/** `--gateway` and `--token`, once every other flag is read; false without them. */
+function withGateway(options: Endpoint, values: GatewayFlags, durable = false): boolean {
+  const { gateway, token } = values;
+  if (gateway === undefined) {
+    if (token !== undefined) throw new UsageError("--token is a gateway's, so it needs --gateway");
+    return false;
+  }
+  // Not echoed: a URL can carry credentials, which fetch refuses with an error that prints them.
+  const url = httpUrl(gateway);
+  if (url === undefined) throw new UsageError("--gateway must be an http or https URL");
+  if (url.username !== "" || url.password !== "") throw new UsageError("--gateway must not carry credentials: pass the token with --token");
+  if (/[?#]/.test(gateway)) throw new UsageError("--gateway must not carry a query or fragment: pass the token with --token");
+  for (const [flag, why] of Object.entries(GATEWAY_REFUSES)) {
+    if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, ${why}`);
+  }
+  if (token === "") throw new UsageError("--token must not be empty");
+  options.gateway = gateway;
+  const given = token ?? (process.env[TOKEN_ENV] || undefined);
+  // fetch refuses a header it cannot send with an error that prints it.
+  if (given !== undefined && !/^[\x20-\x7e]+$/.test(given)) throw new UsageError("the gateway token must be printable ASCII");
+  if (given !== undefined) options.token = given;
+  if (Number(values["batch-size"]) > MAX_GATEWAY_PAGE) throw new UsageError(`--batch-size is at most ${MAX_GATEWAY_PAGE} with --gateway`);
+  // A topic is dropped a minute after its last read, so a slower walk could not follow one.
+  if (durable || Number(values["poll-interval"]) > MAX_TOPIC_POLL) options.durable = true;
+  // One read from the environment is for a node, and none is reached.
+  delete options.apiKey;
+  return true;
+}
+
+function withView(options: Endpoint & ViewRead, values: ViewFlags): void {
+  const view = wrap(() => parseView(values));
+  if (view === undefined) return;
+  if (options.chain === "sui") throw new UsageError("--view is not available with --chain sui: Sui runs no view at a past version");
+  options.view = view;
+}
+
+/** `--with-names`, after `withReplay`, refused where a lookup could only fail. */
+function withNames(options: Endpoint & NameLookup, values: { "with-names"?: boolean }): void {
+  if (!values["with-names"]) return;
+  if (options.replay !== undefined) throw new UsageError("--with-names cannot be combined with --replay: a recording holds no names");
+  if (options.chain !== "sui" && options.network !== "mainnet") {
+    throw new UsageError(`--with-names needs Aptos names, which --network ${options.network} does not serve`);
+  }
+  options.withNames = true;
 }
 
 function withCache(options: { cache?: string }, cache: string | undefined, sui: boolean): void {
@@ -1652,6 +2059,29 @@ function parseStoreRecords(values: StoreFlags, positionals: string[]): ParsedCom
   return { command: "store-records", options };
 }
 
+const DESCRIPTOR_FLAGS = ["account", "handle", "field", "resource", "creation-number"] as const;
+
+function parseStoreTables(values: StoreFlags, positionals: string[]): ParsedCommand {
+  if (positionals.length > 0) throw new UsageError(`--tables takes no event types: ${positionals[0]}`);
+  for (const flag of ["records", ...DESCRIPTOR_FLAGS, ...RECORD_ONLY_FLAGS] as const) {
+    if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --tables`);
+  }
+  if (values.decode !== undefined) throw new UsageError("--decode has no effect on --tables, whose columns are already typed");
+  const sui = chain(values.chain);
+  const options: StoreTablesOptions = {
+    ...endpoint(values, sui),
+    tables: values.tables!.map((target) => moduleRef(target, sui)),
+    ...database(values.db, values.postgres),
+  };
+  withKey(options, values["api-key"]);
+  const fromVersion = version(values["from-version"]);
+  const pollInterval = integer("poll-interval", values["poll-interval"], 0, MAX_TIMEOUT);
+  if (fromVersion !== undefined) options.fromVersion = fromVersion;
+  if (pollInterval !== undefined) options.pollInterval = pollInterval;
+  if (values.name !== undefined) options.name = values.name;
+  return { command: "store-tables", options: withFilter(options, values) };
+}
+
 function parseStore(args: string[]): ParsedCommand {
   const [first, ...rest] = args;
   if (first === "stats" || first === "prune" || first === "cursors") return parseStoreAdmin(first, rest);
@@ -1659,11 +2089,16 @@ function parseStore(args: string[]): ParsedCommand {
   if (values.help) return { command: "help" };
   const target = database(values.db, values.postgres);
   if (values.name === "") throw new UsageError("--name must not be empty");
+  if (values.gateway !== undefined && (values.tables !== undefined || values.records !== undefined)) withGateway({ network: "mainnet" }, values);
+  if (values.tables !== undefined) return parseStoreTables(values, positionals);
   if (values.records !== undefined) return parseStoreRecords(values, positionals);
   for (const flag of RECORD_ONLY_FLAGS) {
+    // --token is also a gateway's.
+    if (flag === "token" && values.gateway !== undefined) continue;
     if (values[flag] !== undefined) throw new UsageError(`--${flag} needs --records`);
   }
   const options: StoreOptions = { ...source("store", values, positionals), ...target };
+  withGateway(options, values, true);
   if (values.name !== undefined) options.name = values.name;
   return { command: "store", options };
 }
@@ -1693,6 +2128,26 @@ function parseRecord(args: string[]): ParsedCommand {
   if (values.out !== undefined) options.out = values.out;
   withCache(options, values.cache, sui);
   return { command: "record", options };
+}
+
+function parseConformance(args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() =>
+    parseArgs({ args, options: CONFORMANCE_OPTIONS, allowPositionals: true, strict: true }),
+  );
+  if (values.help) return { command: "help" };
+  const sui = chain(values.chain);
+  const options: ConformanceOptions = {
+    descriptor: descriptor("conformance", values, positionals, sui),
+    ...endpoint(values, sui, "conformance"),
+  };
+  if (!withGateway(options, values)) withKey(options, values["api-key"]);
+  const fromVersion = version(values["from-version"]);
+  if (fromVersion !== undefined) options.fromVersion = fromVersion;
+  const maxPages = integer("max-pages", values["max-pages"], 1, 1000);
+  if (maxPages !== undefined) options.maxPages = maxPages;
+  const limit = integer("limit", values.limit, 1, 1000);
+  if (limit !== undefined) options.limit = limit;
+  return { command: "conformance", options };
 }
 
 function parseCompare(args: string[]): ParsedCommand {
@@ -1791,17 +2246,33 @@ function parseServe(args: string[]): ParsedCommand {
   const { values, positionals } = wrap(() => parseArgs({ args, options: SERVE_OPTIONS, allowPositionals: true, strict: true }));
   if (values.help) return { command: "help" };
   if (positionals.length > 0) throw new UsageError("serve takes no event types: clients name what they follow");
+  if (values["from-file"] !== undefined) {
+    if (values["from-file"] === "") throw new UsageError("--from-file must not be empty");
+    for (const flag of ["chain", "network", "node-url", "archive", "api-key", "stats"] as const) {
+      if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --from-file, which reads no node`);
+    }
+    if (values.db !== undefined) throw new UsageError("--db cannot be combined with --from-file: its events are already in a file");
+    // A webhook's saved cursor would be a position in the file, wrong for a node read later.
+    if (values.webhooks !== undefined) throw new UsageError("--webhooks cannot be combined with --from-file");
+  }
   const sui = chain(values.chain);
   const options: ServeOptions = {
     ...endpoint(values, sui),
     listen: values.listen === undefined ? { host: "127.0.0.1", port: DEFAULT_SERVE_PORT } : listenAddress(values.listen),
   };
   withKey(options, values["api-key"]);
+  if (values["from-file"] !== undefined) options.fromFile = values["from-file"];
+  if (values.db === "") throw new UsageError("--db must not be empty");
+  if (values.db !== undefined) options.db = values.db;
   if (values.token === "") throw new UsageError("--token must not be empty");
   const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
   if (token !== undefined) options.token = token;
+  if (values["token-file"] === "") throw new UsageError("--token-file must not be empty");
+  if (values["token-file"] !== undefined) options.tokenFile = values["token-file"];
   // A gateway spends its node's rate limit and API key for whoever reaches it.
-  else if (!LOOPBACK.test(options.listen.host)) throw new UsageError(`serve needs --token (or ${TOKEN_ENV}) to listen on ${options.listen.host}`);
+  if (token === undefined && options.tokenFile === undefined && !LOOPBACK.test(options.listen.host)) {
+    throw new UsageError(`serve needs --token (or ${TOKEN_ENV}) or --token-file to listen on ${options.listen.host}`);
+  }
   if (values["allow-origin"] !== undefined) options.allowOrigins = values["allow-origin"].map(origin);
   const pollInterval = integer("poll-interval", values["poll-interval"], 1, MAX_TIMEOUT);
   if (pollInterval !== undefined) options.pollInterval = pollInterval;
@@ -1829,8 +2300,9 @@ function parseServe(args: string[]): ParsedCommand {
 }
 
 function parseQuery(args: string[]): ParsedCommand {
+  const [own, ...more] = splitDescriptors(args);
   const { values, positionals } = wrap(() =>
-    parseArgs({ args, options: QUERY_OPTIONS, allowPositionals: true, strict: true }),
+    parseArgs({ args: own, options: QUERY_OPTIONS, allowPositionals: true, strict: true }),
   );
   if (values.help) return { command: "help" };
   const fromVersion = version(values["from-version"]);
@@ -1857,6 +2329,11 @@ function parseQuery(args: string[]): ParsedCommand {
   withKey(options, values["api-key"]);
   if (limit !== undefined) options.limit = limit;
   withCache(options, values.cache, sui);
+  withGateway(options, values);
+  withReplay(options, values);
+  withNames(options, values);
+  withView(options, values);
+  withGrouping("query", options, values["by-transaction"], more);
   return { command: "query", options: withFilter(options, values) };
 }
 
@@ -1902,6 +2379,9 @@ function parseWatch(args: string[]): ParsedCommand {
   if (limit !== undefined) options.limit = limit;
   if (values["cursor-file"] === "") throw new UsageError("--cursor-file must not be empty");
   if (values["cursor-file"] !== undefined) options.cursorFile = values["cursor-file"];
+  withGateway(options, values, options.cursorFile !== undefined);
+  withNames(options, values);
+  withView(options, values);
   return { command: "watch", options: withFilter(options, values) };
 }
 
@@ -2027,6 +2507,9 @@ function parseTransfers(args: string[]): ParsedCommand {
   if (values.asset !== undefined) options.asset = values.asset;
   if (values.account !== undefined) options.account = values.account;
   if (values["with-asset-info"]) options.withAssetInfo = true;
+  withReplay(options, values);
+  withNames(options, values);
+  withView(options, values);
   return { command: "transfers", options };
 }
 
@@ -2104,6 +2587,24 @@ function parseUpgrades(args: string[]): ParsedCommand {
   const { address } = indexedTarget("upgrades", values, positionals);
   const options: UpgradesCommandOptions = recordWalk({ address, ...withKey(endpoint(values, false), values["api-key"]) }, values);
   return { command: "upgrades", options };
+}
+
+function parseProvenance(args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() =>
+    parseArgs({ args, options: PROVENANCE_OPTIONS, allowPositionals: true, strict: true }),
+  );
+  if (values.help) return { command: "help" };
+  if (chain(values.chain)) throw new UsageError("provenance is not available with --chain sui: SuiClient has no provenance yet");
+  if (positionals.length !== 1) throw new UsageError("provenance needs one object address");
+  const object = checkedAddress(positionals[0]!, false);
+  if (values.indexer !== undefined && httpUrl(values.indexer) === undefined) {
+    throw new UsageError(`--indexer must be an http or https URL: ${values.indexer}`);
+  }
+  const options: ProvenanceCommandOptions = recordWalk(
+    { object, ...(values.indexer !== undefined && { indexer: values.indexer }), ...withKey(endpoint(values, false), values["api-key"]) },
+    values,
+  );
+  return { command: "provenance", options };
 }
 
 function parseTrace(args: string[]): ParsedCommand {
@@ -2205,6 +2706,31 @@ function parsePositions(args: string[]): ParsedCommand {
   return { command: "positions", options };
 }
 
+function parseMonitorState(command: "proposals" | "stake-pools" | "multisig", args: string[]): ParsedCommand {
+  const { values, positionals } = wrap(() =>
+    parseArgs({ args, options: MONITOR_STATE_OPTIONS, allowPositionals: true, strict: true }),
+  );
+  if (values.help) return { command: "help" };
+  if (chain(values.chain)) throw new UsageError(`${command} is not available with --chain sui: SuiClient has no ${command} monitor yet`);
+  const endpointOptions = withKey(endpoint(values, false), values["api-key"]);
+  let options: MonitorCommandOptions;
+  if (command === "multisig") {
+    if (positionals.length !== 1) throw new UsageError("multisig needs one account address");
+    options = { command, address: checkedAddress(positionals[0]!, false), ...endpointOptions };
+  } else {
+    if (positionals.length > 0) throw new UsageError(`${command} takes no arguments: ${positionals[0]}`);
+    options = { command, ...endpointOptions };
+  }
+  const fromVersion = version(values["from-version"]);
+  if (fromVersion !== undefined) {
+    if (command === "multisig" && fromVersion < 1n) throw new UsageError("--from-version must be at least 1 for multisig");
+    options.fromVersion = fromVersion;
+  }
+  const limit = integer("limit", values.limit, 1, Number.MAX_SAFE_INTEGER);
+  if (limit !== undefined) options.limit = limit;
+  return { command: "monitor-state", options };
+}
+
 const TRANSACTION_HASH = /^0x[0-9a-fA-F]{64}$/;
 // Base58 of 32 bytes; SuiClient checks the exact length.
 const SUI_DIGEST = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -2223,6 +2749,7 @@ function parseTx(args: string[]): ParsedCommand {
   const timeout = integer("timeout", values.timeout, 0, MAX_TIMEOUT);
   withKey(options, values["api-key"]);
   if (timeout !== undefined) options.timeout = timeout;
+  withReplay(options, values);
   return { command: "tx", options };
 }
 
@@ -2294,6 +2821,11 @@ function parseCodegen(args: string[]): ParsedCommand {
     if (values.sql !== "sqlite" && values.sql !== "postgres") throw new UsageError(`--sql must be sqlite or postgres: ${values.sql}`);
     options.sql = values.sql;
   }
+  if (values["json-schema"]) {
+    const other = (["validators", "arbitraries", "sql"] as const).find((flag) => values[flag] !== undefined);
+    if (other !== undefined) throw new UsageError(`--json-schema writes no TypeScript, so it cannot be combined with --${other}`);
+    options.jsonSchema = true;
+  }
   if (values.check) {
     if (options.out === undefined) throw new UsageError("--check needs --out <file> to compare with");
     options.check = true;
@@ -2334,6 +2866,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (command === "tail") return parseTail(rest);
   if (command === "forward") return parseForward(rest);
   if (command === "alert") return parseAlert(rest);
+  if (command === "count") return parseCount(rest);
   if (command === "store") return parseStore(rest);
   if (command === "check") return parseCheck(rest);
   if (command === "record") return parseRecord(rest);
@@ -2348,6 +2881,8 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (command === "trace") return parseTrace(rest);
   if (command === "holders") return parseHolders(rest);
   if (command === "positions") return parsePositions(rest);
+  if (command === "provenance") return parseProvenance(rest);
+  if (command === "proposals" || command === "stake-pools" || command === "multisig") return parseMonitorState(command, rest);
   if (command === "balances") return parseBalances(rest);
   if (command === "watch") return parseWatch(rest);
   if (command === "inspect") return parseInspect(rest);
@@ -2356,6 +2891,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (command === "codegen") return parseCodegen(rest);
   if (command === "coverage") return parseCoverage(rest);
   if (command === "compare") return parseCompare(rest);
+  if (command === "conformance") return parseConformance(rest);
   if (command === "monitor") return parseMonitor(rest);
   if (command === "serve") return parseServe(rest);
   throw new UsageError(`unknown command: ${command}`);

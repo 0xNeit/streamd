@@ -1,7 +1,7 @@
 {
   "name": "@streamd/testing",
   "version": "0.1.0",
-  "description": "Start or attach to an Aptos localnet, publish Move packages and assert their events with streamd",
+  "description": "Start or attach to an Aptos localnet or start a Sui one, publish Move packages and assert their events with streamd",
   "type": "module",
   "exports": {
     ".": {
@@ -12,6 +12,16 @@
       "require": {
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
+      }
+    },
+    "./sui": {
+      "import": {
+        "types": "./dist/sui.d.ts",
+        "default": "./dist/sui.js"
+      },
+      "require": {
+        "types": "./dist/sui.d.cts",
+        "default": "./dist/sui.cjs"
       }
     }
   },
@@ -32,10 +42,22 @@
     "@streamd/core": "workspace:*"
   },
   "peerDependencies": {
-    "@aptos-labs/ts-sdk": ">=1.0.0"
+    "@aptos-labs/ts-sdk": ">=1.0.0",
+    "@mysten/sui": "2.39.1",
+    "@streamd/sui": "^0.1.0"
   },
   "devDependencies": {
-    "@aptos-labs/ts-sdk": "^6.3.1"
+    "@aptos-labs/ts-sdk": "^6.3.1",
+    "@mysten/sui": "2.39.1",
+    "@streamd/sui": "workspace:*"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "peerDependenciesMeta": {
+    "@mysten/sui": {
+      "optional": true
+    },
+    "@streamd/sui": {
+      "optional": true
+    }
+  }
 }

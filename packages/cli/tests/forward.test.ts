@@ -1101,3 +1101,55 @@ describe("runForward to Kafka", () => {
     ]);
   });
 });
+
+describe("runForward replay speed", () => {
+  /** An event `ms` of chain time after the first. */
+  const at = (version: number, ms: number): StreamdEvent => ({ ...ev(version), timestamp: 1_700_000_000_000_000n + BigInt(ms) * 1000n });
+  const EVENTS = [at(1, 0), at(2, 0), at(3, 0), at(4, 4000), at(5, 6000)];
+
+  it("sends one delivery per event time, split by batch size, spaced by chain time over the speed", async () => {
+    const times: number[] = [];
+    handler = () => (times.push(performance.now()), new Response("ok"));
+    const h = harness(new MemoryAdapter(EVENTS));
+    expect(await runForward(options({ fromVersion: 0n, toVersion: 5n, replaySpeed: 20, batchSize: 2 }), h.io)).toBe(0);
+    expect(received.map(versions)).toEqual([["1", "2"], ["3"], ["4"], ["5"]]);
+    expect(times[2]! - times[1]!).toBeGreaterThan(150);
+    expect(times[3]! - times[2]!).toBeGreaterThan(70);
+    expect(times[3]! - times[0]!).toBeLessThan(2000);
+    expect(h.errors).toEqual([]);
+  });
+
+  it("catches up after a slow delivery instead of adding it to the pace", async () => {
+    const times: number[] = [];
+    handler = async (_r, n) => {
+      times.push(performance.now());
+      if (n === 1) await Bun.sleep(150);
+      return new Response("ok");
+    };
+    const events = [at(1, 0), at(2, 1000), at(3, 2000), at(4, 3000)];
+    expect(await runForward(options({ fromVersion: 0n, toVersion: 4n, replaySpeed: 10 }), harness(new MemoryAdapter(events)).io)).toBe(0);
+    expect(times).toHaveLength(4);
+    // 300 ms of schedule; adding the 150 ms would make it 450.
+    expect(times[3]! - times[0]!).toBeGreaterThan(280);
+    expect(times[2]! - times[1]!).toBeLessThan(90);
+  });
+
+  it("does not wait for events without a time", async () => {
+    const h = harness(new MemoryAdapter([1, 2, 3].map(ev)));
+    expect(await runForward(options({ fromVersion: 0n, toVersion: 3n, replaySpeed: 0.001 }), h.io)).toBe(0);
+    expect(received.map(versions)).toEqual([["1", "2", "3"]]);
+  });
+
+  it("ends a wait on an interrupt, leaving the cursor before the undelivered page", async () => {
+    const adapter = new MemoryAdapter(EVENTS);
+    const range = { fromVersion: 0n, toVersion: 5n, batchSize: 3 };
+    const h = harness(adapter);
+    const run = runForward(options({ ...range, replaySpeed: 0.01 }), h.io);
+    await until(() => received.length === 1 && existsSync(cursorFile()));
+    h.controller.abort();
+    expect(await run).toBe(0);
+    expect(h.errors).toEqual([]);
+    expect(await runForward(options({ ...range, replaySpeed: 1000 }), harness(adapter).io)).toBe(0);
+    expect(received.map(versions)).toEqual([["1", "2", "3"], ["4"], ["5"]]);
+  });
+});
