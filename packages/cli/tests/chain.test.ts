@@ -77,6 +77,22 @@ describe("chainFor", () => {
   });
 });
 
+describe("chainFor --gateway", () => {
+  it("reads only the gateway, with its token, on either chain", async () => {
+    for (const chain of [undefined, "sui"] as const) {
+      const built = await chainFor({ network: "mainnet", gateway: "http://127.0.0.1:8787", token: "t0ken", ...(chain && { chain, durable: true }) });
+      const calls: unknown[][] = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(String(input), init);
+        calls.push([request.url, request.headers.get("authorization"), ((await request.json()) as { durable?: boolean }).durable]);
+        return Response.json({ events: [], hasMore: false });
+      }) as unknown as typeof fetch;
+      await built.adapter().fetchEvents({ kind: "module", eventType: "0x1::a::B" }, {});
+      expect(calls).toEqual([["http://127.0.0.1:8787/v1/fetch", "Bearer t0ken", chain && true]]);
+    }
+  });
+});
+
 describe("Chain.indexed", () => {
   /** Each request's URL and bearer token, every one refused. */
   async function requests(run: () => Promise<unknown>) {

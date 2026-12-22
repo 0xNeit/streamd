@@ -167,10 +167,12 @@ async function readJson(request: Request): Promise<unknown> {
   }
 }
 
-async function readBody(request: Request): Promise<{ descriptor: EventDescriptor; options: FetchOptions }> {
+async function readBody(request: Request): Promise<{ descriptor: EventDescriptor; options: FetchOptions; durable: boolean }> {
   const body = await readJson(request);
   if (!isObject(body)) throw new StreamdError("The request body must be an object");
-  return { descriptor: parseDescriptor(body.descriptor), options: parseFetchOptions(body.options) };
+  const { durable = false } = body;
+  if (typeof durable !== "boolean") throw new StreamdError('"durable" must be a boolean');
+  return { descriptor: parseDescriptor(body.descriptor), options: parseFetchOptions(body.options), durable };
 }
 
 const WEBHOOK_PATH = /^\/v1\/webhooks\/([0-9a-f]{16})(\/resume)?$/;
@@ -392,10 +394,11 @@ export function createGateway(options: GatewayOptions): Gateway {
   /**
    * A page for `GatewayAdapter`. Topic pages carry `t:<id>` cursors and
    * upstream pages `u:<cursor>`, so each walk stays on the source it began on.
+   * A `durable` walk never begins on a topic, whose cursors end with it.
    */
-  async function fetchPage(descriptor: EventDescriptor, options: FetchOptions): Promise<Response> {
+  async function fetchPage(descriptor: EventDescriptor, options: FetchOptions, durable: boolean): Promise<Response> {
     const { cursor } = options;
-    if (live(options)) {
+    if (live(options) && !durable) {
       const topic = topics.open(descriptor);
       topics.touch(topic);
       return json({ events: [], nextCursor: `t:${topic.id(topic.seq)}`, hasMore: false });
@@ -435,7 +438,7 @@ export function createGateway(options: GatewayOptions): Gateway {
     }
     if (webhooks !== undefined && url.pathname.startsWith("/v1/webhooks")) return webhookRoute(webhooks, request, url);
     if (request.method === "POST") {
-      if (url.pathname === "/v1/fetch") return readBody(request).then(({ descriptor, options }) => fetchPage(descriptor, options));
+      if (url.pathname === "/v1/fetch") return readBody(request).then(({ descriptor, options, durable }) => fetchPage(descriptor, options, durable));
       if (url.pathname === "/v1/head") return version(request, "getHeadVersion");
       if (url.pathname === "/v1/earliest") return version(request, "getEarliestVersion");
     }

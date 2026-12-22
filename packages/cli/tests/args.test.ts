@@ -1,5 +1,5 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { parseCommand, parseTime, UsageError } from "../src/args.js";
+import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { parseCommand, parseTime, TOKEN_ENV, UsageError } from "../src/args.js";
 import { parseKafkaUrl } from "../src/kafka.js";
 import type { AlertOptions, MonitorOptions, ServeOptions, StoreOptions, StoreRecordsOptions, StoreTablesOptions, ForwardOptions, TailOptions } from "../src/args.js";
 
@@ -2586,5 +2586,79 @@ describe("parseCommand count", () => {
     expect(() => read(...range, "--group-by", "a..b", TYPE)).toThrow(/--group-by must be a dotted path/);
     expect(() => read(...range)).toThrow(/count needs at least one event type/);
     expect(() => read(...range, "--limit", "1", TYPE)).toThrow(/--limit/);
+  });
+});
+
+describe("parseCommand --gateway", () => {
+  const URL_ = "http://127.0.0.1:8787";
+  const commands: string[][] = [["tail", TYPE], ["query", "--from-version", "1", TYPE], ["forward", "--to", "http://h", TYPE], ["store", "--db", "e.db", TYPE], ["watch", "0x1"]];
+  const optionsOf = (argv: string[]) => (parseCommand(argv) as unknown as { options: Record<string, unknown> }).options;
+  const [before, key] = [process.env[TOKEN_ENV], process.env.APTOS_API_KEY];
+  afterEach(() => {
+    for (const [name, value] of [[TOKEN_ENV, before], ["APTOS_API_KEY", key]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  it("reads through it on every command, durable where the position is saved", () => {
+    process.env[TOKEN_ENV] = "from-env";
+    process.env.APTOS_API_KEY = "node-key";
+    for (const command of commands) {
+      const options = optionsOf([...command, "--gateway", URL_]);
+      expect(options).toMatchObject({ gateway: URL_, token: "from-env" });
+      expect(options).not.toHaveProperty("apiKey");
+      expect(options.durable).toBe(command[0] === "forward" || command[0] === "store" ? true : undefined);
+      expect(optionsOf([...command, "--gateway", URL_, "--token", "t"])).toMatchObject({ token: "t" });
+    }
+    for (const command of [commands[0]!, commands[4]!]) expect(optionsOf([...command, "--gateway", URL_, "--cursor-file", "c"]).durable).toBe(true);
+    expect(optionsOf(["tail", "--chain", "sui", "--gateway", URL_, "0x2::a::B"])).toMatchObject({ chain: "sui", gateway: URL_ });
+  });
+
+  it("leaves the shared topic where it could not follow one whole", () => {
+    expect(() => parseCommand(["tail", "--gateway", URL_, "--by-transaction", TYPE, "--and", "0x1::coin::CoinWithdraw"])).toThrow(/--and cannot be combined with --gateway on tail/);
+    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE]).durable).toBeUndefined();
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10001", TYPE]).durable).toBe(true);
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10000", TYPE]).durable).toBeUndefined();
+  });
+
+  it("refuses a URL, token or page size that could only fail later", () => {
+    expect(() => parseCommand(["tail", "--gateway", `${URL_}/?access_token=abc`, TYPE])).toThrow(/query or fragment/);
+    expect(() => parseCommand(["tail", "--gateway", `${URL_}?`, TYPE])).toThrow(/query or fragment/);
+    expect(optionsOf(["tail", "--gateway", URL_, "--token", "two words", TYPE]).token).toBe("two words");
+    for (const token of ["SEC\nRET", "s\u00e9cret"]) {
+      expect(() => parseCommand(["tail", "--gateway", URL_, "--token", token, TYPE])).toThrow(/^the gateway token must be printable ASCII$/);
+    }
+    expect(() => parseCommand([...commands[2]!, "--gateway", URL_, "--batch-size", "1001"])).toThrow(/at most 1000/);
+    expect(optionsOf([...commands[2]!, "--gateway", URL_, "--batch-size", "1000"]).batchSize).toBe(1000);
+  });
+
+  it("refuses what only a node serves, and never prints the URL or token", () => {
+    const refused = [["--network", "testnet"], ["--node-url", "http://n"], ["--api-key", "k"], ["--archive", "http://a"], ["--stats"], ["--from-time", "1h"]];
+    for (const command of commands) {
+      for (const flags of refused) {
+        const argv = command[0] === "query" && flags[0] === "--from-time" ? ["query", TYPE] : command;
+        // store has no --from-time of its own.
+        if (command[0] === "store" && flags[0] === "--from-time") continue;
+        expect(() => parseCommand([...argv, "--gateway", URL_, ...flags])).toThrow(`${flags[0]} cannot be combined with --gateway`);
+      }
+      expect(() => parseCommand([...command, "--token", "t0ken"])).toThrow(command[0] === "store" ? "--token needs --records" : "--token is a gateway's, so it needs --gateway");
+      const secret = (() => { try { parseCommand([...command, "--gateway", "http://user:s3cret@h"]); } catch (err) { return String(err); } })();
+      expect(secret).toMatch(/must not carry credentials/);
+      expect(secret).not.toContain("s3cret");
+      expect(() => parseCommand([...command, "--gateway", URL_, "--token", ""])).toThrow("--token must not be empty");
+    }
+    for (const flags of [["--with-names"], ["--view", "0x1::a::b"], ["--replay", "f"]]) {
+      expect(() => parseCommand(["tail", TYPE, "--gateway", URL_, ...flags])).toThrow(`${flags[0]} cannot be combined with --gateway`);
+    }
+    expect(() => parseCommand(["query", "--from-version", "1", TYPE, "--gateway", URL_, "--cache", "f"])).toThrow("--cache cannot be combined with --gateway");
+    expect(() => parseCommand(["store", "--db", "e.db", "--gateway", URL_, "--records", "transfers"])).toThrow("--records cannot be combined with --gateway");
+    expect(() => parseCommand(["store", "--db", "e.db", "--gateway", URL_, "--tables", "0x1"])).toThrow("--tables cannot be combined with --gateway");
+    try {
+      parseCommand(["tail", TYPE, "--gateway", "ftp://user:s3cret@h", "--token", "t0ken"]);
+      throw new Error("expected a refusal");
+    } catch (err) {
+      expect((err as Error).message).toBe("--gateway must be an http or https URL");
+    }
   });
 });

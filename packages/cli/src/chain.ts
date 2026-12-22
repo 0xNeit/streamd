@@ -6,6 +6,7 @@ import { parseModuleAbi } from "@streamd/codegen";
 import type { ListModules, LoadModule, ModuleAbi } from "@streamd/codegen";
 import { ArchiveFallbackAdapter, CachingAdapter, PoolAdapter, RoutingAdapter, StreamdError, StreamdNetworkError, replayAdapter, toStreamdError } from "@streamd/core";
 import type { CachingAdapterOptions, EventAdapter, ModuleEventDescriptor, StreamdClient } from "@streamd/core";
+import { GatewayAdapter } from "@streamd/gateway";
 import type { Endpoint } from "./args.js";
 import type { TypeChecks } from "./check.js";
 import { message } from "./format.js";
@@ -179,6 +180,11 @@ function replaying(path: string): HeadAdapter {
   return adapter as HeadAdapter;
 }
 
+/** `--gateway`: reads answered by a streamd gateway, whichever chain it serves. */
+export function gatewayAdapter({ gateway, token, durable }: Endpoint): GatewayAdapter {
+  return new GatewayAdapter({ url: gateway!, ...(token !== undefined && { token }), ...(durable && { durable }) });
+}
+
 function aptosChain(endpoint: Endpoint, cache?: CachingAdapterOptions, stats?: RequestStats): Chain {
   const one = sendOnce();
   const config = aptosConfig(endpoint, one);
@@ -192,7 +198,8 @@ function aptosChain(endpoint: Endpoint, cache?: CachingAdapterOptions, stats?: R
     new FullnodeScanAdapter(new Aptos(aptosConfig(endpoint, client))),
     ...(endpoint.extraNodeUrls?.map((url) => node(url, client)) ?? []),
   ];
-  let shared: HeadAdapter | undefined = endpoint.replay === undefined ? undefined : replaying(endpoint.replay);
+  let shared: HeadAdapter | undefined =
+    endpoint.gateway !== undefined ? (gatewayAdapter(endpoint) as unknown as HeadAdapter) : endpoint.replay === undefined ? undefined : replaying(endpoint.replay);
   // Built once, so every client and adapter() share each node's counts.
   const reads = () => {
     if (shared !== undefined) return shared;
@@ -286,8 +293,9 @@ export function aptosCodegenLoader(
 /**
  * The chain `endpoint` names; Sui's packages load only here, on `--chain sui`.
  * `cache` wraps the endpoint's reads, on Aptos only: Sui pages are never final.
- * `stats` counts each node and archive behind those reads.
+ * `stats` counts each node and archive behind those reads. Through a gateway
+ * no chain SDK is reached, so Sui's is not loaded.
  */
 export async function chainFor(endpoint: Endpoint, cache?: CachingAdapterOptions, stats?: RequestStats): Promise<Chain> {
-  return endpoint.chain === "sui" ? suiChain(endpoint, stats) : aptosChain(endpoint, cache, stats);
+  return endpoint.chain === "sui" && endpoint.gateway === undefined ? suiChain(endpoint, stats) : aptosChain(endpoint, cache, stats);
 }
