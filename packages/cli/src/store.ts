@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { StreamdError } from "@streamd/core";
 import type { EventTable, StreamdClient, Subscription } from "@streamd/core";
 import {
@@ -122,8 +123,15 @@ async function openBackend({ db, postgres }: Target, starters: Starters, io: Sto
   return { start: (options) => starters.sqlite(store, options), close: () => opened.close?.() };
 }
 
-/** Prefixed for Sui, so a database shared by both chains never resumes from the other's cursor. */
-const networkName = (options: Endpoint) => (options.chain === "sui" ? `sui:${options.network}` : options.network);
+/**
+ * Prefixed for Sui, so a database shared by both chains never resumes from the
+ * other's cursor, and for a gateway, whose cursors no node takes. Its URL is
+ * hashed, since no gateway URL is printed or stored.
+ */
+function networkName({ gateway, chain, network }: Endpoint): string {
+  if (gateway !== undefined) return `gateway:${createHash("sha256").update(new URL(gateway).href).digest("hex").slice(0, 16)}`;
+  return chain === "sui" ? `sui:${network}` : network;
+}
 
 /** The cursor name: `--name`, or one derived from the chain, network, descriptor and filter. */
 function cursorName(options: StoreOptions): string {

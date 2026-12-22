@@ -52,7 +52,7 @@ import type { AlertRule } from "./alert-rules.js";
 import { runBalances } from "./balances.js";
 import { openCache } from "./cache.js";
 import type { PageCache } from "./cache.js";
-import { aptosCodegenLoader, aptosConfig, chainFor, resourceReader } from "./chain.js";
+import { aptosCodegenLoader, aptosConfig, chainFor, gatewayAdapter, resourceReader } from "./chain.js";
 import { runCheck } from "./check.js";
 import { runCompare } from "./compare.js";
 import { runConformance } from "./conformance.js";
@@ -64,7 +64,6 @@ import { loadSui } from "./sui.js";
 import { generateEventTypes, generateJsonSchema } from "@streamd/codegen";
 import { MemoryAdapter, StreamdClient } from "@streamd/core";
 import type { CachingAdapterOptions } from "@streamd/core";
-import { GatewayAdapter } from "@streamd/gateway";
 import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
 import { startLocalnet } from "@streamd/testing";
@@ -650,10 +649,7 @@ async function compare(options: CompareOptions): Promise<number> {
 }
 
 async function conformance(options: ConformanceOptions): Promise<number> {
-  const adapter =
-    options.gateway === undefined
-      ? (await chainFor(options)).adapter()
-      : new GatewayAdapter({ url: options.gateway, ...(options.token !== undefined && { token: options.token }) });
+  const adapter = options.gateway === undefined ? (await chainFor(options)).adapter() : gatewayAdapter(options);
   return runConformance(options, {
     adapter,
     write: (line) => process.stdout.write(line),

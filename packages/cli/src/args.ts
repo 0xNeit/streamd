@@ -28,6 +28,12 @@ export interface Endpoint {
   stats?: true;
   /** `--replay`: a recording file every read is answered from, with no node; Aptos only. */
   replay?: string;
+  /** `--gateway`: read through a streamd gateway, which has a node of its own; never printed. */
+  gateway?: string;
+  /** The gateway's token; never printed, and set only with `gateway`. */
+  token?: string;
+  /** With `gateway`, the command saves its cursor, so it must outlive the gateway. */
+  durable?: true;
 }
 
 /** Where events come from: shared by `tail` and `forward`. */
@@ -425,10 +431,6 @@ export interface CompareOptions extends Endpoint {
 
 export interface ConformanceOptions extends Endpoint {
   descriptor: EventDescriptor;
-  /** Check a streamd gateway instead of a node. */
-  gateway?: string;
-  /** The gateway's token; never printed, and set only with `gateway`. */
-  token?: string;
   fromVersion?: bigint;
   maxPages?: number;
   /** Page size. */
@@ -575,6 +577,7 @@ const SOURCE_OPTIONS = {
 } as const;
 
 const GROUP_OPTIONS = { "by-transaction": { type: "boolean" } } as const;
+const GATEWAY_OPTIONS = { gateway: { type: "string" }, token: { type: "string" } } as const;
 const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
 
@@ -591,6 +594,7 @@ const COUNT_OPTIONS = {
 } as const;
 
 const TAIL_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...GROUP_OPTIONS,
   ...VIEW_OPTIONS,
   ...WITH_NAMES,
@@ -612,6 +616,7 @@ const DELIVERY_OPTIONS = {
 } as const;
 
 const FORWARD_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...SOURCE_OPTIONS,
   ...FROM_TIME,
   ...DELIVERY_OPTIONS,
@@ -636,6 +641,7 @@ const ALERT_OPTIONS = {
 } as const;
 
 const STORE_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...SOURCE_OPTIONS,
   db: { type: "string" },
   postgres: { type: "string" },
@@ -740,6 +746,7 @@ const RECORD_OPTIONS = {
 } as const;
 
 const QUERY_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...GROUP_OPTIONS,
   ...VIEW_OPTIONS,
   ...WITH_NAMES,
@@ -874,6 +881,7 @@ const BALANCES_OPTIONS = {
 } as const;
 
 const WATCH_OPTIONS = {
+  ...GATEWAY_OPTIONS,
   ...VIEW_OPTIONS,
   ...WITH_NAMES,
   ...READ_OPTIONS,
@@ -1270,8 +1278,9 @@ Options:
                          time, 60 an hour a minute), one delivery per block time
   --max-pages <n>        compare: most pages read from each node (default: 10); conformance: most
                          pages walked (default: 3)
-  --gateway <url>        conformance: the streamd gateway to check, its token from --token or
-                         ${TOKEN_ENV}
+  --gateway <url>        tail, query, forward, store, watch: read through this streamd gateway, not a
+                         node; conformance: the gateway to check. Its token comes from --token
+                         or ${TOKEN_ENV}
   --interval <ms>        monitor: time between rounds, and each node call's timeout
                          (default: 10000)
   --window <duration>    monitor: how far back the window sums reach, as 30s, 5m, 1h or 1d
@@ -1670,6 +1679,7 @@ function parseTail(args: string[]): ParsedCommand {
     }
     options.format = values.format;
   }
+  withGateway(options, values, options.cursorFile !== undefined);
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
@@ -1699,6 +1709,7 @@ function parseForward(args: string[]): ParsedCommand {
     ...source("forward", values, positionals),
     ...delivery("forward", values, DEFAULT_CURSOR_FILE, brokerUrl),
   };
+  withGateway(options, values, true);
   if (kafka) {
     if (values.header !== undefined) throw new UsageError("--header is for webhooks: the Kafka sink sets only its own headers");
     if (values.topic === undefined || values.topic === "") throw new UsageError("--to kafka:// needs --topic <name>");
@@ -1879,6 +1890,52 @@ function withReplay(options: Endpoint & { cache?: string }, values: { replay?: s
   options.replay = file;
 }
 
+interface GatewayFlags {
+  gateway?: string;
+  token?: string;
+  [flag: string]: unknown;
+}
+
+/** What a gateway decides for itself or does not serve, and why. */
+const GATEWAY_REFUSES: Record<string, string> = {
+  network: "which has a node of its own",
+  "node-url": "which has a node of its own",
+  "api-key": "which has a node of its own",
+  archive: "which has a node of its own",
+  cache: "which marks no page as settled",
+  stats: "whose own /metrics counts its node",
+  replay: "which would read nothing from it",
+  "from-time": "which serves no block times: use --from-version",
+  "with-names": "which serves no names",
+  view: "which runs no views",
+  records: "which serves events, not records",
+  tables: "which serves no module ABIs",
+};
+
+/** `--gateway` and `--token`, once every other flag is read; false without them. */
+function withGateway(options: Endpoint, values: GatewayFlags, durable = false): boolean {
+  const { gateway, token } = values;
+  if (gateway === undefined) {
+    if (token !== undefined) throw new UsageError("--token is a gateway's, so it needs --gateway");
+    return false;
+  }
+  // Not echoed: a URL can carry credentials, which fetch refuses with an error that prints them.
+  const url = httpUrl(gateway);
+  if (url === undefined) throw new UsageError("--gateway must be an http or https URL");
+  if (url.username !== "" || url.password !== "") throw new UsageError("--gateway must not carry credentials: pass the token with --token");
+  for (const [flag, why] of Object.entries(GATEWAY_REFUSES)) {
+    if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, ${why}`);
+  }
+  if (token === "") throw new UsageError("--token must not be empty");
+  options.gateway = gateway;
+  const given = token ?? (process.env[TOKEN_ENV] || undefined);
+  if (given !== undefined) options.token = given;
+  if (durable) options.durable = true;
+  // One read from the environment is for a node, and none is reached.
+  delete options.apiKey;
+  return true;
+}
+
 function withView(options: Endpoint & ViewRead, values: ViewFlags): void {
   const view = wrap(() => parseView(values));
   if (view === undefined) return;
@@ -2008,12 +2065,16 @@ function parseStore(args: string[]): ParsedCommand {
   if (values.help) return { command: "help" };
   const target = database(values.db, values.postgres);
   if (values.name === "") throw new UsageError("--name must not be empty");
+  if (values.gateway !== undefined && (values.tables !== undefined || values.records !== undefined)) withGateway({ network: "mainnet" }, values);
   if (values.tables !== undefined) return parseStoreTables(values, positionals);
   if (values.records !== undefined) return parseStoreRecords(values, positionals);
   for (const flag of RECORD_ONLY_FLAGS) {
+    // --token is also a gateway's.
+    if (flag === "token" && values.gateway !== undefined) continue;
     if (values[flag] !== undefined) throw new UsageError(`--${flag} needs --records`);
   }
   const options: StoreOptions = { ...source("store", values, positionals), ...target };
+  withGateway(options, values, true);
   if (values.name !== undefined) options.name = values.name;
   return { command: "store", options };
 }
@@ -2055,20 +2116,7 @@ function parseConformance(args: string[]): ParsedCommand {
     descriptor: descriptor("conformance", values, positionals, sui),
     ...endpoint(values, sui, "conformance"),
   };
-  if (values.gateway === undefined) {
-    if (values.token !== undefined) throw new UsageError("--token is a gateway's, so it needs --gateway");
-    withKey(options, values["api-key"]);
-  } else {
-    // Not echoed: a URL can carry credentials.
-    if (httpUrl(values.gateway) === undefined) throw new UsageError("--gateway must be an http or https URL");
-    for (const flag of ["network", "node-url", "api-key"] as const) {
-      if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, which has a node of its own`);
-    }
-    if (values.token === "") throw new UsageError("--token must not be empty");
-    options.gateway = values.gateway;
-    const token = values.token ?? (process.env[TOKEN_ENV] || undefined);
-    if (token !== undefined) options.token = token;
-  }
+  if (!withGateway(options, values)) withKey(options, values["api-key"]);
   const fromVersion = version(values["from-version"]);
   if (fromVersion !== undefined) options.fromVersion = fromVersion;
   const maxPages = integer("max-pages", values["max-pages"], 1, 1000);
@@ -2250,6 +2298,7 @@ function parseQuery(args: string[]): ParsedCommand {
   withKey(options, values["api-key"]);
   if (limit !== undefined) options.limit = limit;
   withCache(options, values.cache, sui);
+  withGateway(options, values);
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
@@ -2299,6 +2348,7 @@ function parseWatch(args: string[]): ParsedCommand {
   if (limit !== undefined) options.limit = limit;
   if (values["cursor-file"] === "") throw new UsageError("--cursor-file must not be empty");
   if (values["cursor-file"] !== undefined) options.cursorFile = values["cursor-file"];
+  withGateway(options, values, options.cursorFile !== undefined);
   withNames(options, values);
   withView(options, values);
   return { command: "watch", options: withFilter(options, values) };

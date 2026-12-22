@@ -45,6 +45,29 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("expected a failure");
 }
 
+describe("GatewayAdapter durable", () => {
+  it("resumes a walk that had no start on a restarted gateway, where a topic's cursor is gone", async () => {
+    const source = new CountingAdapter();
+    source.push(ev(1), ev(2));
+    const first = setup({}, source).gateway;
+    const durable = (gateway: Gateway) =>
+      new GatewayAdapter({ url: "http://localhost/", durable: true, fetch: async (url, init) => (await gateway.fetch(new Request(url, init)))! });
+    const adapter = durable(first);
+    const page = await adapter.fetchEvents(PINGS, { limit: 10 });
+    expect(page.events.map((e) => e.version)).toEqual([2n]);
+    source.push(ev(3));
+    // Past the poll interval the gateway shares identical reads for.
+    await Bun.sleep(20);
+    // Asked again with no cursor, the start stays where it was.
+    expect((await adapter.fetchEvents(PINGS, { limit: 10 })).events.map((e) => e.version)).toEqual([2n, 3n]);
+    const topic = await through(first).fetchEvents(PINGS, { limit: 10 });
+    first.close();
+    const second = setup({}, source).gateway;
+    expect((await durable(second).fetchEvents(PINGS, { cursor: page.nextCursor })).events.map((e) => e.version)).toEqual([3n]);
+    expect(await failure(through(second).fetchEvents(PINGS, { cursor: topic.nextCursor }))).toMatchObject({ statusCode: 410 });
+  });
+});
+
 describe("GatewayAdapter", () => {
   it("follows the gateway's live topic, every client sharing one upstream walk", async () => {
     const { gateway, source } = setup();
