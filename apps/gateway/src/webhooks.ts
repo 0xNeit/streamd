@@ -24,11 +24,15 @@ export interface WebhookView {
   delivered: number;
   /** Why the webhook failed, while it is `failed`. */
   lastError?: string;
+  /** ISO 8601: when POSTs start being signed with the secret `rotate` returned; absent once they are. */
+  secretChangesAt?: string;
 }
 
 /** What the webhook file holds per webhook. */
 interface WebhookRecord extends WebhookView {
   secret: string;
+  /** Signs from `secretChangesAt` on; the two are set together. */
+  nextSecret?: string;
 }
 
 export interface WebhooksOptions {
@@ -64,13 +68,27 @@ interface Running {
 const ID = /^[0-9a-f]{16}$/;
 const SECRET = /^[0-9a-f]{64}$/;
 const VERSION = /^\d{1,20}$/;
+/** How long the old secret goes on signing after `rotate`, in seconds: a day by default, thirty at most. */
+const DEFAULT_GRACE = 86_400;
+const MAX_GRACE = 30 * 86_400;
 
 function hex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function view({ secret: _secret, ...rest }: WebhookRecord): WebhookView {
-  return { ...rest };
+/** Swaps in a rotated secret whose time has come; the file catches up at its next write, or on load. */
+function settle(record: WebhookRecord): WebhookRecord {
+  if (record.nextSecret !== undefined && Date.parse(record.secretChangesAt!) <= Date.now()) {
+    record.secret = record.nextSecret;
+    delete record.nextSecret;
+    delete record.secretChangesAt;
+  }
+  return record;
+}
+
+function view(record: WebhookRecord): WebhookView {
+  const { secret: _secret, nextSecret: _next, ...rest } = settle(record);
+  return rest;
 }
 
 /** One stored webhook, validated, so a hand-edited or torn file stops the gateway rather than misbehaving. */
@@ -88,6 +106,9 @@ function parseRecord(value: unknown, index: number): WebhookRecord {
   if (typeof v.fromVersion !== "string" || !VERSION.test(v.fromVersion)) bad("fromVersion");
   if (v.cursor !== undefined && (typeof v.cursor !== "string" || v.cursor === "")) bad("cursor");
   if (v.lastError !== undefined && typeof v.lastError !== "string") bad("lastError");
+  if (v.nextSecret !== undefined && (typeof v.nextSecret !== "string" || !SECRET.test(v.nextSecret))) bad("nextSecret");
+  const dated = typeof v.secretChangesAt === "string" && !Number.isNaN(Date.parse(v.secretChangesAt));
+  if ((v.nextSecret !== undefined || v.secretChangesAt !== undefined) && !(v.nextSecret !== undefined && dated)) bad("secretChangesAt");
   const record: WebhookRecord = {
     id: v.id as string,
     url: parseTarget(v.url).href,
@@ -100,6 +121,10 @@ function parseRecord(value: unknown, index: number): WebhookRecord {
   };
   if (v.cursor !== undefined) record.cursor = v.cursor as string;
   if (v.lastError !== undefined) record.lastError = v.lastError as string;
+  if (v.nextSecret !== undefined) {
+    record.nextSecret = v.nextSecret as string;
+    record.secretChangesAt = v.secretChangesAt as string;
+  }
   return record;
 }
 
@@ -234,6 +259,39 @@ export class Webhooks {
     return view(entry.record);
   }
 
+  /**
+   * Gives the webhook a new secret, returned only here. POSTs go on being signed
+   * with the old one for `graceSeconds`, so a receiver has time to accept both.
+   */
+  rotate(id: string, body: unknown = {}): (WebhookView & { secret: string }) | undefined {
+    if (!isObject(body) || Array.isArray(body) || Object.keys(body).some((key) => key !== "graceSeconds")) {
+      throw new StreamdError('The request body must be an object with only "graceSeconds"');
+    }
+    const grace = "graceSeconds" in body ? body.graceSeconds : DEFAULT_GRACE;
+    if (!Number.isSafeInteger(grace) || (grace as number) < 0 || (grace as number) > MAX_GRACE) {
+      throw new StreamdError(`"graceSeconds" must be an integer from 0 to ${MAX_GRACE}`);
+    }
+    const entry = this.running.get(id);
+    if (entry === undefined) return undefined;
+    if (this.closed) throw new StreamdNetworkError("The gateway is closing", 503);
+    const record = settle(entry.record);
+    const { secret: old, nextSecret, secretChangesAt } = record;
+    const secret = hex(32);
+    record.nextSecret = secret;
+    record.secretChangesAt = new Date(Date.now() + (grace as number) * 1000).toISOString();
+    settle(record);
+    try {
+      this.save();
+    } catch (err) {
+      record.secret = old;
+      delete record.nextSecret;
+      delete record.secretChangesAt;
+      if (nextSecret !== undefined) Object.assign(record, { nextSecret, secretChangesAt });
+      throw err;
+    }
+    return { ...view(record), secret };
+  }
+
   /** Stops every webhook, abandoning in-flight posts, and saves each cursor. */
   close(): void {
     if (this.closed) return;
@@ -298,7 +356,6 @@ export class Webhooks {
   /** Checked on every attempt, so a name re-pointed at a private address after registration is refused when next used. */
   private sink(record: WebhookRecord, timeout: number): DeliverySink {
     const target = parseTarget(record.url);
-    const post = webhookSink({ to: record.url, secret: record.secret, timeout });
     return {
       send: async (body, signal) => {
         try {
@@ -306,7 +363,8 @@ export class Webhooks {
         } catch (err) {
           return { ok: false, failure: err instanceof Error ? err.message : String(err), retryable: true };
         }
-        return post.send(body, signal);
+        // Built per attempt, so a retry after the secret changes is signed with the new one.
+        return webhookSink({ to: record.url, secret: settle(record).secret, timeout }).send(body, signal);
       },
     };
   }

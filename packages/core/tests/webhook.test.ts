@@ -68,6 +68,15 @@ describe("verifyWebhook", () => {
     expect(String((err as Error).message)).not.toContain(SECRET);
   });
 
+  it("accepts any of several secrets, and refuses an empty list or entry", async () => {
+    expect(await verifyWebhook(BODY, sign(BODY), ["new", SECRET])).toBe(true);
+    expect(await verifyWebhook(BODY, sign(BODY, "new"), ["new", SECRET])).toBe(true);
+    expect(await verifyWebhook(BODY, sign(BODY, "other"), ["new", SECRET])).toBe(false);
+    for (const secrets of [[], [SECRET, ""], [SECRET, undefined as unknown as string]]) {
+      await expect(verifyWebhook(BODY, sign(BODY), secrets)).rejects.toBeInstanceOf(StreamdError);
+    }
+  });
+
   it("throws when the runtime has no Web Crypto", async () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
     Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });

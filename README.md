@@ -5306,7 +5306,8 @@ export default {
 It runs wherever Web Crypto does (browsers, edge workers, Bun, Deno, Node 19+) and compares in
 constant time through `crypto.subtle.verify`. A string body is read as UTF-8. A missing or
 malformed header, a changed body or another secret gives `false`; the hex may be either case.
-An empty secret, a body that is neither a string nor a `Uint8Array`, or a runtime without
+Pass several secrets, `[next, current]`, while replacing one, and any of them may have signed.
+An empty secret or list, a body that is neither a string nor a `Uint8Array`, or a runtime without
 `crypto.subtle` throws a `StreamdError`.
 
 The sending side is in core too, for code that posts its own webhooks the way `forward` and the
@@ -5348,6 +5349,8 @@ Bun.serve({ port: 8787, fetch: receive });
 ```sh
 streamd forward --to http://127.0.0.1:8787 --secret "$STREAMD_WEBHOOK_SECRET" 0x1::coin::DepositEvent
 ```
+
+`secret` also takes a list, so a receiver accepts the old and the new one while you replace it.
 
 Under `node:http` or Express, wrap it with `toNodeHandler` from `@streamd/receiver/node`:
 
@@ -6901,6 +6904,7 @@ curl -X POST http://127.0.0.1:8787/v1/webhooks -H "content-type: application/jso
 | `GET /v1/webhooks/<id>` | one webhook |
 | `DELETE /v1/webhooks/<id>` | 204; it stops at once, abandoning a POST in flight |
 | `POST /v1/webhooks/<id>/resume` | restarts a failed webhook from its cursor |
+| `POST /v1/webhooks/<id>/rotate` | the webhook with a new `secret`, returned only here, and `secretChangesAt`, when POSTs start being signed with it |
 
 The routes take the gateway's token like every other, and exist only with `--webhooks`.
 Without a token they refuse any request carrying an `Origin` header (403): a loopback gateway
@@ -6917,6 +6921,12 @@ is reachable from every page its operator opens, so browsers are kept off the we
 - **A target that keeps failing.** Once a batch fails past its retries, or polling gives up,
   the webhook is marked `failed` with the reason in `lastError`, stops, and keeps its cursor.
   `resume` delivers from that page on. A failed webhook stays failed across restarts.
+- **Replacing a secret.** After `rotate`, POSTs are signed with the old secret for 24 hours, or for
+  the `graceSeconds` in a JSON body (0 to 2592000). Give the receiver both secrets
+  (`secret: [next, current]`) in that time and drop the old one a few minutes
+  after `secretChangesAt`, so a POST signed just before it still passes. For a leaked secret send `{"graceSeconds":0}`: POSTs are signed with the new one at once, and a receiver without
+  it answers `401`, which marks the webhook `failed` until you `resume` it. Rotating again before the
+  switch replaces the pending secret.
 - **Targets.** `http` or `https`, no credentials in the URL. The gateway refuses a host that
   is, or resolves to, a loopback, private, link-local, shared, multicast or reserved address,
   checked at registration and again before every POST, unless `--webhook-allow-private` is

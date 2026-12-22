@@ -54,6 +54,19 @@ describe("createAlertReceiver", () => {
     expect(r.alerts).toEqual([alert(), anomaly, alert(120_000_000n)]);
   });
 
+  it("takes an alert signed with any of several secrets", async () => {
+    const r = recorder();
+    const receive = createAlertReceiver({ secret: ["next", SECRET], onAlert: r.onAlert });
+    const statuses = [];
+    for (const [i, secret] of ["next", SECRET, "other"].entries()) {
+      const body = serializeAlert(alert(BigInt(i) * 60_000_000n));
+      statuses.push((await receive(await post(body, { signature: await sign(body, secret) }))).status);
+    }
+    expect(statuses).toEqual([204, 204, 401]);
+    expect(r.alerts).toHaveLength(2);
+    for (const secret of [[], ["ok", ""]]) expect(() => createAlertReceiver({ secret, onAlert: r.onAlert })).toThrow(/secret must be/);
+  });
+
   it("keys the store by namespaced id", async () => {
     const store = new MemoryDedupStore();
     const receive = createAlertReceiver({ secret: SECRET, namespace: "prod", store, onAlert: () => {} });

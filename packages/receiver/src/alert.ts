@@ -5,8 +5,8 @@ import type { SharedOptions } from "./receiver.js";
 import type { DedupStore } from "./store.js";
 
 export interface AlertReceiverOptions extends SharedOptions {
-  /** The secret `streamd alert --secret` signs with. Unsigned deliveries are refused. */
-  secret: string;
+  /** The secret `streamd alert --secret` signs with, or several while one is replaced. Unsigned deliveries are refused. */
+  secret: string | readonly string[];
   /**
    * Called once per alert `id`. The id is recorded as handled only once this
    * resolves; a throw or rejection answers 500, so `streamd alert` sends it again.

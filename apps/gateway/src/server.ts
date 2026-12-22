@@ -175,7 +175,7 @@ async function readBody(request: Request): Promise<{ descriptor: EventDescriptor
   return { descriptor: parseDescriptor(body.descriptor), options: parseFetchOptions(body.options), durable };
 }
 
-const WEBHOOK_PATH = /^\/v1\/webhooks\/([0-9a-f]{16})(\/resume)?$/;
+const WEBHOOK_PATH = /^\/v1\/webhooks\/([0-9a-f]{16})(?:\/(resume|rotate))?$/;
 
 function notFound(): Response {
   return json({ error: { name: "Error", message: "Not found" } }, 404);
@@ -460,8 +460,10 @@ export function createGateway(options: GatewayOptions): Gateway {
     if (id === undefined) return notFound();
     if (match![2] !== undefined) {
       if (request.method !== "POST") return notFound();
-      const resumed = hooks.resume(id);
-      return resumed === undefined ? notFound() : json(resumed);
+      // The body is optional on rotate, but one that is there is read or refused, never ignored: it may shorten the grace period.
+      const bare = request.body === null || request.headers.get("content-length") === "0";
+      const changed = match![2] === "resume" ? hooks.resume(id) : hooks.rotate(id, bare ? {} : await readJson(request));
+      return changed === undefined ? notFound() : json(changed);
     }
     if (request.method === "GET") {
       const found = hooks.get(id);
