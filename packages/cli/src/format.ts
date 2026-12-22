@@ -31,7 +31,7 @@ export function printable(text: string): string {
   return text.replace(CONTROL, "?");
 }
 
-/** One aligned line for a person watching a stream: UTC time, type, sender, payload. */
+/** One aligned line for a person watching a stream: UTC time, type, sender (by name when looked up), payload. */
 export function prettyEvent(event: StreamdEvent): string {
   const payload =
     JSON.stringify(event.data, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : v)) ?? "null";
@@ -39,7 +39,7 @@ export function prettyEvent(event: StreamdEvent): string {
     [
       clock(event.timestamp).padEnd(TIME_WIDTH),
       clip(event.type.replace(/^[^:]*::/, ""), TYPE_WIDTH).padEnd(TYPE_WIDTH),
-      shortAddress(event.sender).padEnd(SENDER_WIDTH),
+      (event.senderName ? clip(event.senderName, SENDER_WIDTH) : shortAddress(event.sender)).padEnd(SENDER_WIDTH),
       clip(payload, PAYLOAD_WIDTH),
     ].join("  "),
   );

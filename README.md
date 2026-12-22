@@ -5101,6 +5101,26 @@ on an array; an empty entry or segment, or a leading `*`, exits `2`. The paths a
 database keep separate positions. A `--cursor-file` does not: give each filter its own. The flags
 work the same under `--chain sui`, where `sender` and `entryFunction` come from the transaction.
 
+### Add sender names
+
+`--with-names` on `tail`, `query`, `watch` and `transfers` looks up the primary name of each
+printed event's sender and adds it as `senderName`, through the client's
+[name cache](#sender-names):
+
+```sh
+streamd query --with-names --from-time 1m --limit 5 0x1::fungible_asset::Withdraw
+streamd transfers --with-names --chain sui --limit 5 --batch-size 500
+```
+
+`senderName` is the name the sender has now, even on old events. It is `null` when the sender has
+no name, and absent when the event has no sender. Only
+events that pass the filter flags are looked up, one request per new sender. With
+`tail --format pretty` the name takes the address's place in the sender column. A lookup that
+fails ends `query` with exit `1`; a followed command retries the page.
+
+It needs a chain with names: Aptos mainnet, or `--chain sui`. Other Aptos networks are refused
+with exit `2`, and so is `--replay`, since a recording holds no names.
+
 ### Forward events to a webhook
 
 `streamd forward` follows the same descriptors as `tail` and POSTs each batch of matching
@@ -5781,6 +5801,7 @@ base units as a decimal string and `from` or `to` left out when that side is unk
 | `--asset <asset>` | only this asset: on Aptos a fungible-asset metadata or token object address (`0xa` for APT), a coin type or a legacy token id; under `--chain sui` a coin type |
 | `--account <address or name>` | only what this account sent or received: an address, an ANS name on Aptos mainnet, or a SuiNS name under `--chain sui`, resolved once |
 | `--with-asset-info` | add `symbol` and `decimals` to each record, read once per asset |
+| `--with-names` | add the sender's primary name as `senderName`; see [Add sender names](#add-sender-names) |
 | `--to-version <n \| head>` | read the range up to this version, or the head read once, then exit; needs `--from-version` or `--from-time` |
 | `--order <asc \| desc>` | with `--to-version`: oldest or newest first (default `asc`) |
 | `--limit <n>` | exit after printing `n` records |

@@ -136,6 +136,7 @@ function openTailStream(options: TailOptions, parsed: ParsedTailCursor, io: Tail
     ...start,
     ...(pollInterval !== undefined && { pollInterval }),
     ...(decode !== undefined && { decode }),
+    ...(options.withNames && { withNames: true }),
     ...(filter !== undefined && { where: filterPredicate(filter) }),
     signal: io.signal,
     onError: report,

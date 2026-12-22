@@ -118,6 +118,7 @@ export function runWatch(options: WatchCommandOptions, io: WatchIO): Promise<num
         ...(fromTime !== undefined && { fromTime }),
         ...(pollInterval !== undefined && { pollInterval }),
         ...(decode !== undefined && { decode }),
+        ...(options.withNames && { withNames: true }),
         ...(filter !== undefined && { where: filterPredicate(filter) }),
         onError: (err) => {
           report(err);
