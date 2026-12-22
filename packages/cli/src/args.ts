@@ -1679,8 +1679,11 @@ function parseTail(args: string[]): ParsedCommand {
     }
     options.format = values.format;
   }
-  // Topics are polled apart, so merging them could cut a transaction in two.
-  withGateway(options, values, options.cursorFile !== undefined || more.length > 0);
+  if (values.gateway !== undefined && more.length > 0) {
+    // It answers each descriptor from a page read at its own time, so a merge could cut a transaction in two.
+    throw new UsageError("--and cannot be combined with --gateway on tail: a gateway reads each descriptor apart");
+  }
+  withGateway(options, values, options.cursorFile !== undefined);
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
@@ -1899,8 +1902,8 @@ interface GatewayFlags {
 
 /** The most events a gateway serves per page. */
 const MAX_GATEWAY_PAGE = 1000;
-/** The slowest poll, in ms, that follows a gateway's topic. */
-const MAX_TOPIC_POLL = 30_000;
+/** The slowest poll, in ms, that follows a gateway's topic: its backoff must stay inside the topic's minute. */
+const MAX_TOPIC_POLL = 10_000;
 
 /** What a gateway decides for itself or does not serve, and why. */
 const GATEWAY_REFUSES: Record<string, string> = {
@@ -1929,7 +1932,7 @@ function withGateway(options: Endpoint, values: GatewayFlags, durable = false): 
   const url = httpUrl(gateway);
   if (url === undefined) throw new UsageError("--gateway must be an http or https URL");
   if (url.username !== "" || url.password !== "") throw new UsageError("--gateway must not carry credentials: pass the token with --token");
-  if (url.search !== "" || url.hash !== "") throw new UsageError("--gateway must not carry a query or fragment: pass the token with --token");
+  if (/[?#]/.test(gateway)) throw new UsageError("--gateway must not carry a query or fragment: pass the token with --token");
   for (const [flag, why] of Object.entries(GATEWAY_REFUSES)) {
     if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, ${why}`);
   }
@@ -1937,7 +1940,7 @@ function withGateway(options: Endpoint, values: GatewayFlags, durable = false): 
   options.gateway = gateway;
   const given = token ?? (process.env[TOKEN_ENV] || undefined);
   // fetch refuses a header it cannot send with an error that prints it.
-  if (given !== undefined && !/^[\x21-\x7e]+$/.test(given)) throw new UsageError("the gateway token must be printable ASCII with no spaces");
+  if (given !== undefined && !/^[\x20-\x7e]+$/.test(given)) throw new UsageError("the gateway token must be printable ASCII");
   if (given !== undefined) options.token = given;
   if (Number(values["batch-size"]) > MAX_GATEWAY_PAGE) throw new UsageError(`--batch-size is at most ${MAX_GATEWAY_PAGE} with --gateway`);
   // A topic is dropped a minute after its last read, so a slower walk could not follow one.

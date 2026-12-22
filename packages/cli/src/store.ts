@@ -129,7 +129,7 @@ async function openBackend({ db, postgres }: Target, starters: Starters, io: Sto
  * hashed, since no gateway URL is printed or stored.
  */
 function networkName({ gateway, chain, network }: Endpoint): string {
-  if (gateway !== undefined) return `gateway:${createHash("sha256").update(new URL(gateway).href).digest("hex").slice(0, 16)}`;
+  if (gateway !== undefined) return `gateway:${createHash("sha256").update(new URL(gateway).href.replace(/\/+$/, "")).digest("hex").slice(0, 16)}`;
   return chain === "sui" ? `sui:${network}` : network;
 }
 

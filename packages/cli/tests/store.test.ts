@@ -96,10 +96,11 @@ describe("runStore", () => {
   it("names a gateway's cursor by its URL, hashed, however it is written", async () => {
     const db = new Database(":memory:");
     const adapter = new MemoryAdapter([ev(1)]);
-    for (const gateway of ["http://h:8787", "http://h:8787/", "http://other"]) {
+    for (const gateway of ["http://h:8787", "http://h:8787/", "http://other/x"]) {
       const before = gateway === "http://h:8787" ? 0 : 1;
       await run(adapter, db, options({ gateway }), () => stored(db).length > 0 && cursors(db).length > before);
     }
+    await run(adapter, db, options({ gateway: "http://other/x/" }), () => false);
     expect(cursors(db)).toHaveLength(2);
     for (const name of cursors(db)) expect(name).toMatch(/^gateway:[0-9a-f]{16}:\{/);
   });

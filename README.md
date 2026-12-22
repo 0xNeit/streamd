@@ -6603,17 +6603,19 @@ STREAMD_GATEWAY_TOKEN="$TOKEN" streamd tail --gateway http://127.0.0.1:8787 0x1:
 ```
 
 - **Sharing.** A `tail` or `watch` with no start follows the gateway's live topic, which every client
-  of the same descriptor shares. If the gateway restarts, that position is gone, and the command exits
+  of the same descriptor shares. If the gateway restarts, or its requests fail for about a
+  minute, that position is gone, and the command exits
   `1` once its retries run out, about five minutes. A gateway follows 32 topics unless `serve` is given
   `--max-topics`, and a `watch` takes one per address.
 - **Saved positions.** `forward`, `store`, and `tail` or `watch` with `--cursor-file` read through the
-  gateway's node instead of a topic, so they resume after a restart. So does a `tail` that merges
-  descriptors with `--and` or polls less often than every 30 seconds. A cursor saved
+  gateway's node instead of a topic, so they resume after a restart. So does a `tail` or
+  `watch` that polls less often than every 10 seconds. A cursor saved
   through a gateway does not work against a node, or the reverse, so give each its own file.
   `store` names its cursor by the gateway's URL.
 - **Refused**, with exit `2`: the flags that name or count a node (`--network`, `--node-url`,
   `--api-key`, `--archive`, `--cache`, `--stats`), and what a gateway does not serve (`--from-time`,
-  `--with-names`, `--view`, `store --records` and `--tables`). For a gateway over Sui add `--chain sui`,
+  `--with-names`, `--view`, `store --records` and `--tables`, and `--and` on
+  `tail`, since each descriptor is read apart and a transaction could come out in two). For a gateway over Sui add `--chain sui`,
   so descriptors are checked as Sui's.
 - **The token** comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and is never printed. A URL that carries
   credentials or a query is refused.
@@ -6808,6 +6810,9 @@ const streamd = new StreamdClient({ adapter: new GatewayAdapter({ url: "http://1
 streamd.on(descriptor, (event) => console.log(event));                    // the shared topic
 const recent = await streamd.getEvents(descriptor, { fromVersion: -1000n }); // the gateway's node
 ```
+
+Follow several descriptors as whole transactions (`onTransaction` with a list) against a node, not a
+gateway, which reads each descriptor apart and could split one.
 
 Pass `durable: true` when you save the cursor and resume later. A walk with no start then reads the
 gateway's node, starting where the node would, since a topic's cursor is lost when the gateway restarts.
