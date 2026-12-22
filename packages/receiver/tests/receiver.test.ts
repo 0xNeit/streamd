@@ -55,6 +55,19 @@ function recorder() {
 }
 
 describe("createReceiver", () => {
+  it("takes a delivery signed with any of its secrets, and needs at least one", async () => {
+    const r = recorder();
+    const receive = createReceiver({ secret: ["new-secret", SECRET], onEvents: r.onEvents });
+    const [one, two, three] = [bodyOf([ev(1n)]), bodyOf([ev(2n)]), bodyOf([ev(3n)])];
+    expect((await receive(await post(one))).status).toBe(204);
+    expect((await receive(await post(two, { signature: await sign(two, "new-secret") }))).status).toBe(204);
+    expect((await receive(await post(three, { signature: await sign(three, "other") }))).status).toBe(401);
+    expect(r.calls.flat().map((e) => e.version)).toEqual([1n, 2n]);
+    for (const secret of [[], [SECRET, ""]]) {
+      expect(() => createReceiver({ secret, onEvents: r.onEvents })).toThrow("non-empty list");
+    }
+  });
+
   it("hands the parsed events to onEvents and answers 204", async () => {
     const r = recorder();
     const receive = createReceiver({ secret: SECRET, onEvents: r.onEvents });
