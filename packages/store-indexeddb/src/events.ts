@@ -25,6 +25,8 @@ import type { IdbFactoryLike, IdbRequestLike } from "./pages.js";
 const EVENTS = "events";
 const META = "meta";
 const EDGE_KEY = "edge";
+/** Counts `clear()` calls, so a subscription begun before one can tell. */
+const GENERATION_KEY = "generation";
 const CURSOR_PREFIX = "cursor:";
 const TYPE_INDEX = "type";
 const STRUCT_INDEX = "struct";
@@ -92,6 +94,8 @@ function versionKey(version: unknown): string {
   return version.toString().padStart(20, "0");
 }
 
+const generationOf = (stored: unknown): number => (typeof stored === "number" ? stored : 0);
+
 const structOf = (type: string): string => type.split("<", 1)[0]!;
 
 function rowOf(event: StreamdEvent): Row {
@@ -136,6 +140,11 @@ export class IndexedDbEventStore implements CheckpointStore {
    * origin's storage quota rejects with a `StreamdError` naming the quota.
    */
   async write(events: readonly StreamdEvent[], checkpoint?: Checkpoint): Promise<void> {
+    return this.writeSince(undefined, events, checkpoint);
+  }
+
+  /** @internal `write`, refused once `clear()` has run since `generation()` answered `generation`. */
+  async writeSince(generation: number | undefined, events: readonly StreamdEvent[], checkpoint?: Checkpoint): Promise<void> {
     // Checked before the transaction opens, so a bad event writes nothing.
     const rows = events.map(rowOf);
     const name = checkpoint === undefined ? undefined : requireName(checkpoint.name);
@@ -143,10 +152,26 @@ export class IndexedDbEventStore implements CheckpointStore {
     if (cursor !== undefined && typeof cursor !== "string") {
       throw new StreamdError("A checkpoint cursor must be a string or undefined");
     }
+    let cleared = false;
     await this.update((tx) => {
-      for (const row of rows) tx.objectStore(EVENTS).put(row);
-      if (name !== undefined && cursor !== undefined) tx.objectStore(META).put(cursor, name);
+      const meta = tx.objectStore(META);
+      const put = () => {
+        for (const row of rows) tx.objectStore(EVENTS).put(row);
+        if (name !== undefined && cursor !== undefined) meta.put(cursor, name);
+      };
+      if (generation === undefined) return put();
+      const current = meta.get(GENERATION_KEY);
+      current.onsuccess = () => {
+        cleared = generationOf(current.result) !== generation;
+        if (!cleared) put();
+      };
     });
+    if (cleared) throw new StreamdError("The store was cleared; call storeEvents again to start over");
+  }
+
+  /** @internal Changes with every `clear()`, in any tab. */
+  async generation(): Promise<number> {
+    return generationOf(await this.read((tx) => request(tx.objectStore(META).get(GENERATION_KEY), "read")));
   }
 
   /** The cursor saved under `name`, or `undefined`. */
@@ -175,11 +200,20 @@ export class IndexedDbEventStore implements CheckpointStore {
     });
   }
 
-  /** Forgets everything stored: events, cursors and the pruned edge, for example on sign-out. */
+  /**
+   * Forgets everything stored: events, cursors and the pruned edge, for
+   * example on sign-out. A `storeEvents` subscription begun before it, in any
+   * tab, writes nothing more: its next batch fails and ends it.
+   */
   async clear(): Promise<void> {
     await this.update((tx) => {
-      tx.objectStore(EVENTS).clear();
-      tx.objectStore(META).clear();
+      const meta = tx.objectStore(META);
+      const current = meta.get(GENERATION_KEY);
+      current.onsuccess = () => {
+        tx.objectStore(EVENTS).clear();
+        meta.clear();
+        meta.put(generationOf(current.result) + 1, GENERATION_KEY);
+      };
     });
   }
 
@@ -362,11 +396,14 @@ export async function storeEvents(
   if (descriptor?.kind === "resource" || descriptor?.kind === "object") {
     throw new StreamdError(`IndexedDbEventStore keeps events, so it cannot store ${descriptor.kind} changes`);
   }
+  // Read before the cursor, so a clear in between refuses the writes rather than hiding what it deleted.
+  const generation = await store.generation();
+  const write = (events: readonly StreamdEvent[], checkpoint?: Checkpoint) => store.writeSince(generation, events, checkpoint);
   return checkpointedSubscription(
-    store,
+    { readCursor: (saved) => store.readCursor(saved), write },
     name,
     listener,
-    (events, checkpoint) => store.write(events, checkpoint),
+    write,
     (deliver, resolved) => client.onBatch(descriptor, deliver, resolved),
   );
 }

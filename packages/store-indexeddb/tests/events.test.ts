@@ -155,6 +155,43 @@ describe("storeEvents", () => {
     expect(await open().readCursor("s")).not.toBe(saved);
   });
 
+  it.each(["stopped just before", "left running through"])("starts over after a clear, from a subscription %s it", async (how) => {
+    const source = new MemoryAdapter([ev(1n), ev(2n)]);
+    const errors: string[] = [];
+    const store = open();
+    const follow = () =>
+      storeEvents(new StreamdClient({ adapter: source, defaultPollInterval: 5 }), store, module(A), {
+        name: "s",
+        fromVersion: 0n,
+        onError: (error) => errors.push(`${error.message} ${String(error.cause)}`),
+      });
+    const adapter = new IndexedDbStoreAdapter(store);
+    const first = await follow();
+    await first.caughtUp;
+    if (how.startsWith("stopped")) {
+      const before = first.cursor;
+      source.push(ev(3n));
+      // Stopped as its cursor moves, so unsubscribing still has that cursor to save.
+      while (first.cursor === before) await new Promise(setImmediate);
+      first.unsubscribe();
+    }
+    await store.clear();
+    if (first.active) source.push(ev(3n));
+    if (first.active) {
+      await settled(async () => !first.active);
+      expect(errors.join()).toContain("store was cleared");
+    }
+    await Bun.sleep(20);
+    expect(first.active).toBe(false);
+    expect(await open().readCursor("s")).toBeUndefined();
+    expect(await adapter.getHeadVersion()).toBe(0n);
+
+    const second = await follow();
+    await settled(async () => (await adapter.getHeadVersion()) === 3n);
+    await second[Symbol.asyncDispose]();
+    expect(ids((await adapter.fetchEvents(module(A))).events)).toEqual(["1:0", "2:0", "3:0"]);
+  });
+
   it("refuses what it could not serve back, and a missing name", async () => {
     const client = new StreamdClient({ adapter: new MemoryAdapter([]) });
     const resource = { kind: "resource", accountAddress: "0x1", resourceType: "0x1::a::B" } as const;
