@@ -31,16 +31,16 @@ export function printable(text: string): string {
   return text.replace(CONTROL, "?");
 }
 
-/** One aligned line for a person watching a stream: UTC time, type, sender (by name when looked up), payload. */
+/** One aligned line for a person watching a stream: UTC time, type, sender (by name when looked up), payload and any view result. */
 export function prettyEvent(event: StreamdEvent): string {
-  const payload =
-    JSON.stringify(event.data, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : v)) ?? "null";
+  const json = (value: unknown) => JSON.stringify(value, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : v)) ?? "null";
   return printable(
     [
       clock(event.timestamp).padEnd(TIME_WIDTH),
       clip(event.type.replace(/^[^:]*::/, ""), TYPE_WIDTH).padEnd(TYPE_WIDTH),
       (event.senderName ? clip(event.senderName, SENDER_WIDTH) : shortAddress(event.sender)).padEnd(SENDER_WIDTH),
-      clip(payload, PAYLOAD_WIDTH),
+      clip(json(event.data), PAYLOAD_WIDTH),
+      ...(event.state === undefined ? [] : [clip(json(event.state), PAYLOAD_WIDTH)]),
     ].join("  "),
   );
 }

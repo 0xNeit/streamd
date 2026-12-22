@@ -5,6 +5,8 @@ import type { EventDescriptor, ModuleEventDescriptor, MoveEventType } from "@str
 import { FILTER_OPTIONS, parseDecode, parseFilter } from "./filter.js";
 import { parseKafkaUrl } from "./kafka.js";
 import type { CliFilter, FilterFlags } from "./filter.js";
+import { VIEW_OPTIONS, parseView } from "./view.js";
+import type { CliView, ViewFlags } from "./view.js";
 
 export type Network = "mainnet" | "testnet" | "devnet" | "movement-mainnet" | "movement-testnet";
 
@@ -46,7 +48,12 @@ interface NameLookup {
   withNames?: true;
 }
 
-export interface TailOptions extends SourceOptions, NameLookup {
+/** `--view`; Aptos only. */
+interface ViewRead {
+  view?: CliView;
+}
+
+export interface TailOptions extends SourceOptions, NameLookup, ViewRead {
   limit?: number;
   cursorFile?: string;
   format?: "json" | "pretty";
@@ -176,7 +183,7 @@ export interface ExplainCommandOptions extends Endpoint {
   timeout?: number;
 }
 
-export interface QueryOptions extends Endpoint, NameLookup {
+export interface QueryOptions extends Endpoint, NameLookup, ViewRead {
   descriptor: EventDescriptor;
   /** Exactly one of `fromVersion` and `fromTime` is set. */
   fromVersion?: bigint;
@@ -206,7 +213,7 @@ export interface RecordWalkOptions extends Endpoint {
 }
 
 /** Bounded through `iterateTransfers` or `getTransfers`; followed through `transfers`. */
-export interface TransfersOptions extends RecordWalkOptions, NameLookup {
+export interface TransfersOptions extends RecordWalkOptions, NameLookup, ViewRead {
   /** An asset as the chain's client takes it; validated there. */
   asset?: string;
   /** An address or name; validated and resolved by the chain's client. */
@@ -314,7 +321,7 @@ export interface BalancesCommandOptions extends Endpoint {
 }
 
 /** Several `account` walks through `watch`; each address is in long form. */
-export interface WatchCommandOptions extends Endpoint, NameLookup {
+export interface WatchCommandOptions extends Endpoint, NameLookup, ViewRead {
   /** Non-empty. */
   addresses: string[];
   fromVersion?: bigint;
@@ -538,6 +545,7 @@ const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
 
 const TAIL_OPTIONS = {
+  ...VIEW_OPTIONS,
   ...WITH_NAMES,
   replay: { type: "string" },
   ...SOURCE_OPTIONS,
@@ -683,6 +691,7 @@ const RECORD_OPTIONS = {
 } as const;
 
 const QUERY_OPTIONS = {
+  ...VIEW_OPTIONS,
   ...WITH_NAMES,
   replay: { type: "string" },
   ...FROM_TIME,
@@ -710,6 +719,7 @@ const WALK_OPTIONS = {
 } as const;
 
 const TRANSFERS_OPTIONS = {
+  ...VIEW_OPTIONS,
   ...WITH_NAMES,
   replay: { type: "string" },
   ...READ_OPTIONS,
@@ -814,6 +824,7 @@ const BALANCES_OPTIONS = {
 } as const;
 
 const WATCH_OPTIONS = {
+  ...VIEW_OPTIONS,
   ...WITH_NAMES,
   ...READ_OPTIONS,
   ...FILTER_OPTIONS,
@@ -1046,6 +1057,11 @@ Options:
                          balances: an asset to follow, repeatable (default: APT, or SUI)
                          swaps: only swaps with this asset on either side; trace: only
                          transfers of this asset
+  --view <addr::mod::fn> tail, query, watch, transfers: run a view function at each event's version
+                         and add what it returns as state (Aptos only)
+  --arg <arg>            with --view, repeatable in order: field:<path> from the event's data,
+                         sender, or a literal as address:, bool:, u8: to u256:, string: or hex:
+  --type-arg <type>      with --view: a type argument, repeatable in order
   --with-names           tail, query, watch, transfers: add the sender's primary name as senderName
                          (Aptos mainnet, or --chain sui)
   --with-asset-info      transfers, activity: add each asset's symbol and decimals
@@ -1568,6 +1584,7 @@ function parseTail(args: string[]): ParsedCommand {
   }
   withReplay(options, values);
   withNames(options, values);
+  withView(options, values);
   return { command: "tail", options };
 }
 
@@ -1718,6 +1735,13 @@ function withReplay(options: Endpoint & { cache?: string }, values: { replay?: s
   const clash = values["node-url"] !== undefined ? "node-url" : values.archive !== undefined ? "archive" : options.cache !== undefined ? "cache" : values.stats ? "stats" : undefined;
   if (clash !== undefined) throw new UsageError(`--${clash} cannot be combined with --replay, which answers every read from the file`);
   options.replay = file;
+}
+
+function withView(options: Endpoint & ViewRead, values: ViewFlags): void {
+  const view = wrap(() => parseView(values));
+  if (view === undefined) return;
+  if (options.chain === "sui") throw new UsageError("--view is not available with --chain sui: Sui runs no view at a past version");
+  options.view = view;
 }
 
 /** `--with-names`, after `withReplay`, refused where a lookup could only fail. */
@@ -2085,6 +2109,7 @@ function parseQuery(args: string[]): ParsedCommand {
   withCache(options, values.cache, sui);
   withReplay(options, values);
   withNames(options, values);
+  withView(options, values);
   return { command: "query", options: withFilter(options, values) };
 }
 
@@ -2131,6 +2156,7 @@ function parseWatch(args: string[]): ParsedCommand {
   if (values["cursor-file"] === "") throw new UsageError("--cursor-file must not be empty");
   if (values["cursor-file"] !== undefined) options.cursorFile = values["cursor-file"];
   withNames(options, values);
+  withView(options, values);
   return { command: "watch", options: withFilter(options, values) };
 }
 
@@ -2258,6 +2284,7 @@ function parseTransfers(args: string[]): ParsedCommand {
   if (values["with-asset-info"]) options.withAssetInfo = true;
   withReplay(options, values);
   withNames(options, values);
+  withView(options, values);
   return { command: "transfers", options };
 }
 

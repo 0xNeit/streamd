@@ -1,6 +1,7 @@
 import type { EventFilter, StreamdClient } from "@streamd/core";
 import type { QueryOptions } from "./args.js";
 import { filterPredicate } from "./filter.js";
+import { viewRequest } from "./view.js";
 import { formatEvent, message } from "./format.js";
 
 export interface QueryIO {
@@ -31,6 +32,7 @@ export async function runQuery(options: QueryOptions, io: QueryIO): Promise<numb
     ...(limit !== undefined && { limit }),
     ...(decode !== undefined && { decode }),
     ...(options.withNames && { withNames: true }),
+    ...(options.view !== undefined && { withState: viewRequest(options.view) }),
     ...(narrow !== undefined && { where: filterPredicate(narrow) }),
   };
   try {

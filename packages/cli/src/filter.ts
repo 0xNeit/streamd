@@ -36,21 +36,22 @@ const EXPRESSION = /^([^=!<>]*)(==|!=|<=|>=|=|<|>)(.*)$/;
 const INTEGER = /^-?\d+$/;
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 
-function hasField(data: unknown, segments: readonly string[]): boolean {
+/** The value at a dotted path, own fields and array positions only; undefined when missing. */
+export function fieldAt(data: unknown, segments: readonly string[]): unknown {
   let current: unknown = data;
   for (const seg of segments) {
     if (Array.isArray(current)) {
       const index = ARRAY_INDEX.test(seg) ? Number(seg) : -1;
-      if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return false;
+      if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return undefined;
       current = current[index];
     } else if (typeof current === "object" && current !== null) {
-      if (!Object.hasOwn(current, seg)) return false;
+      if (!Object.hasOwn(current, seg)) return undefined;
       current = (current as Record<string, unknown>)[seg];
     } else {
-      return false;
+      return undefined;
     }
   }
-  return current !== undefined;
+  return current;
 }
 
 function clause(raw: string): WhereClause {
@@ -75,7 +76,7 @@ function wherePredicate({ path, op, value }: WhereClause): EventPredicate {
   const equal = value === "true" || value === "false" ? some(whereField(path, value === "true"), whereField(path, value)) : whereField(path, value);
   if (op === "==") return equal;
   const segments = path.split(".");
-  return (event) => hasField(event.data, segments) && !equal(event);
+  return (event) => fieldAt(event.data, segments) !== undefined && !equal(event);
 }
 
 /** The filter the flags describe, or undefined when none is set; throws a message naming the flag. */
