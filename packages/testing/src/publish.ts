@@ -31,9 +31,14 @@ export async function buildPublishPayload(
     if (!MOVE_IDENTIFIER.test(name)) throw new StreamdError(`Named address ${JSON.stringify(name)} is not a Move identifier`);
     return `${name}=${requireAddress(value)}`;
   });
+  return oneAtATime(packageDir, () => compile(cli, packageDir, named));
+}
+
+/** Runs `build` once every earlier one of the same package has ended. */
+export async function oneAtATime<T>(packageDir: string, build: () => Promise<T>): Promise<T> {
   const key = resolve(packageDir);
   const previous = compiling.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => {}).then(() => compile(cli, packageDir, named));
+  const current = previous.catch(() => {}).then(build);
   compiling.set(key, current);
   try {
     return await current;
@@ -78,14 +83,17 @@ export function parsePublishPayload(json: unknown): PublishPayload {
   return { metadataBytes: metadata.value, moduleBytecode: code as string[] };
 }
 
-function run(cli: string, args: string[], failure: string): Promise<void> {
+/** Runs a CLI to its end and resolves with its stdout; a failure rejects with the tail of its output. */
+export function run(cli: string, args: string[], failure: string, options: { name?: string; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"], ...(options.env !== undefined && { env: options.env }) });
     let output = "";
+    const stdout: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
     const keep = (chunk: Buffer) => (output = (output + chunk).slice(-OUTPUT_CHARS));
     child.stdout?.on("data", keep);
     child.stderr?.on("data", keep);
-    child.on("error", (err) => reject(spawnError(cli, err)));
-    child.once("close", (code) => (code === 0 ? resolve() : reject(new StreamdError(`${failure}:\n${output.trim()}`))));
+    child.on("error", (err) => reject(spawnError(cli, err, options.name)));
+    child.once("close", (code) => (code === 0 ? resolve(Buffer.concat(stdout).toString()) : reject(new StreamdError(`${failure}:\n${output.trim()}`))));
   });
 }

@@ -895,6 +895,39 @@ await localnet.client.expectEvents(hash).toEmit({ kind: "module", eventType: `${
 - **Its own test.** `bun run test:localnet` in `packages/testing` starts two localnets side by
   side and asserts a published package's events on each; the normal test run skips it.
 
+#### A Sui network
+
+`startSuiLocalnet()` from `@streamd/testing/sui` does the same with the installed `sui` CLI and gives
+you a `SuiClient`. It needs `@mysten/sui`, which Aptos users do not:
+
+```ts
+import { Transaction } from "@mysten/sui/transactions";
+import { startSuiLocalnet } from "@streamd/testing/sui";
+
+await using localnet = await startSuiLocalnet();
+const account = await localnet.fundedAccount(); // an Ed25519Keypair holding 1000 SUI
+const { packageId } = await localnet.publish("./move/counter", { account });
+
+const transaction = new Transaction();
+transaction.moveCall({ target: `${packageId}::counter::bump`, arguments: [transaction.pure.u64(42)] });
+const { Transaction: sent } = await account.signAndExecuteTransaction({ transaction, client: localnet.sui });
+await localnet.client.expectEvents(sent!.digest).toEmit({ kind: "module", eventType: `${packageId}::counter::Bumped` });
+```
+
+- **Start.** It runs `sui start --force-regenesis` with a faucet on free ports and resolves once the
+  faucet answers, a few seconds on an M-series Mac. `cli`, `readyTimeout` and `client` work as above,
+  and so do its errors. The CLI binds the node's port on every interface.
+- **CLI version.** `expectEvents`, `eventsOf` and `previewEvents` work on any recent CLI. Following or
+  querying events (`on`, `getEvents`) needs the node's `ListEvents`, which `sui` added in 1.77; an
+  older one fails with `UNIMPLEMENTED`.
+- **Your own setup is untouched.** The CLI runs with `SUI_CONFIG_DIR` in the instance's temporary
+  directory, never `~/.sui`.
+- **Publish.** `publish(packageDir, { account, buildEnv? })` compiles with `sui move build`, publishes
+  from `account`, who receives the `UpgradeCap`, and resolves `{ transactionHash, packageId }`.
+  `buildEnv` is the `Move.toml` environment to build for (default `testnet`). Dependencies must already
+  be on the network, as Sui's own framework is. The CLI writes `build/` and `Move.lock` in the package.
+- **Stop.** `stop()` sends SIGTERM, then removes the directory.
+
 ### Preview a transaction's events before signing
 
 ```ts
