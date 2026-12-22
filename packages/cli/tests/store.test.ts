@@ -2,10 +2,10 @@ import { PGlite } from "@electric-sql/pglite";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { MemoryAdapter, StreamdClient, StreamdError, StreamdNetworkError } from "@streamd/core";
-import type { EventAdapter, EventCallback, StreamdEvent, SubscriptionOptions } from "@streamd/core";
-import type { StoreOptions, StoreRecordsOptions } from "../src/args.js";
+import type { EventAdapter, EventCallback, EventTable, StreamdEvent, SubscriptionOptions } from "@streamd/core";
+import type { StoreOptions, StoreRecordsOptions, StoreTablesOptions } from "../src/args.js";
 import { redactUrl } from "../src/format.js";
-import { openDatabase, runStore, runStoreRecords, type OpenDatabase, type PostgresConnection } from "../src/store.js";
+import { openDatabase, runStore, runStoreRecords, runStoreTables, type OpenDatabase, type PostgresConnection } from "../src/store.js";
 
 const TYPE = "0x1::coin::DepositEvent";
 const OTHER = "0x1::coin::WithdrawEvent";
@@ -523,5 +523,80 @@ describe("redactUrl", () => {
 
   it("names no part of a URL it cannot parse", () => {
     expect(redactUrl("postgres://:::secret")).toBe("the URL");
+  });
+});
+
+describe("runStoreTables", () => {
+  const TABLES: EventTable[] = [
+    { eventType: TYPE, table: "coin_deposit_event", generic: false, columns: [{ name: "n", type: "u64", path: ["n"], nullable: false }] },
+    { eventType: OTHER, table: "coin_withdraw_event", generic: false, columns: [{ name: "n", type: "u64", path: ["n"], nullable: false }] },
+  ];
+  const tableOptions = (extra: Partial<StoreTablesOptions> = {}): StoreTablesOptions => ({
+    network: "mainnet", tables: [{ address: "0x1", module: "coin" }], pollInterval: 1, fromVersion: 0n, ...extra,
+  });
+
+  /** Runs until `done` holds, then aborts, resolving to the exit code. */
+  async function follow(events: StreamdEvent[], opts: StoreTablesOptions, io: { db?: OpenDatabase; pg?: PostgresConnection }, done: () => boolean | Promise<boolean>) {
+    if (io.db !== undefined) io.db.close = () => {};
+    const errors: string[] = [];
+    const controller = new AbortController();
+    const client = new StreamdClient({ adapter: new MemoryAdapter(events) });
+    const running = runStoreTables(
+      opts,
+      { client, open: io.db === undefined ? refuse : () => io.db!, connect: io.pg === undefined ? refuse : () => io.pg!, error: (m) => errors.push(m), signal: controller.signal },
+      async () => TABLES,
+    );
+    for (let i = 0; i < 300; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      // The tables are not there on the first tick.
+      if (await Promise.resolve().then(done).catch(() => false)) break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    controller.abort();
+    const code = await running;
+    client.destroy();
+    return { code, errors };
+  }
+
+  const rows = (db: Database, table: string) => (db.query(`SELECT n FROM ${table} ORDER BY version`).all() as { n: string }[]).map((r) => r.n);
+
+  it("fills one SQLite table per event struct and resumes past the saved cursor", async () => {
+    const db = new Database(":memory:");
+    const events = [ev(1), ev(2, OTHER)];
+    expect(await follow(events, tableOptions({ db: "e.db" }), { db }, () => rows(db, "coin_withdraw_event").length === 1)).toEqual({ code: 0, errors: [] });
+    expect(cursors(db)).toEqual(['tables:mainnet:[{"address":"0x1","module":"coin"}]']);
+    db.run("DELETE FROM coin_deposit_event");
+    await follow([...events, ev(3)], tableOptions({ db: "e.db" }), { db }, () => rows(db, "coin_deposit_event").length === 1);
+    // Version 1 is behind the cursor, so it is not written again.
+    expect(rows(db, "coin_deposit_event")).toEqual(["3"]);
+  });
+
+  it("applies the filter and gives it a cursor of its own", async () => {
+    const db = new Database(":memory:");
+    const filter: StoreTablesOptions["filter"] = { senders: [], functions: [], where: [{ path: "n", op: ">=", value: "2" }] };
+    await follow([ev(1), ev(2)], tableOptions({ db: "e.db", filter }), { db }, () => rows(db, "coin_deposit_event").length === 1);
+    expect(rows(db, "coin_deposit_event")).toEqual(["2"]);
+    expect(cursors(db)[0]).toContain(JSON.stringify(filter));
+  });
+
+  it("fills Postgres tables", async () => {
+    const { pg, connection } = pglite();
+    const count = async () => (await pg.query<{ n: string }>("SELECT n::text FROM coin_deposit_event ORDER BY version")).rows.map((r) => r.n);
+    const { code, errors } = await follow([ev(1), ev(2)], tableOptions({ postgres: "postgres://h/db" }), { pg: connection }, async () => (await count()).length === 2);
+    expect({ code, errors }).toEqual({ code: 0, errors: [] });
+    expect(await count()).toEqual(["1", "2"]);
+    expect(connection.closed).toBe(1);
+  });
+
+  it.each([
+    ["a module that cannot be read", async () => { throw new StreamdError("Module 0x1::nope not found"); }, "streamd: Module 0x1::nope not found"],
+    ["modules with no event", async () => [], "streamd: no #[event] struct in the --tables modules"],
+  ] as [string, () => Promise<EventTable[]>, string][])("exits 1 on %s before opening the database", async (_name, load, expected) => {
+    const errors: string[] = [];
+    const client = new StreamdClient({ adapter: new MemoryAdapter([]) });
+    const io = { client, open: refuse, connect: refuse, error: (m: string) => errors.push(m), signal: new AbortController().signal };
+    expect(await runStoreTables(tableOptions({ db: "e.db" }), io, load)).toBe(1);
+    expect(errors).toEqual([expected]);
+    client.destroy();
   });
 });

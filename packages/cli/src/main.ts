@@ -34,6 +34,7 @@ import type {
   StoreAdminOptions,
   StoreOptions,
   StoreRecordsOptions,
+  StoreTablesOptions,
   SwapsCommandOptions,
   TailOptions,
   TraceCommandOptions,
@@ -57,6 +58,7 @@ import { runCodegenWatch } from "./codegen-watch.js";
 import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
 import { generateEventTypes } from "@streamd/codegen";
+import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
 import { startLocalnet } from "@streamd/testing";
 import { message } from "./format.js";
@@ -71,9 +73,9 @@ import { runRecord, writeAtomically } from "./record.js";
 import { runActivity, runProvenance, runSales, runSwaps, runUpgrades } from "./records.js";
 import type { RecordsIO } from "./records.js";
 import { runServe } from "./serve.js";
-import { sqlTables } from "./sql.js";
+import { eventTablesOf, sqlTables } from "./sql.js";
 import { RequestStats, onStatsSignal } from "./stats.js";
-import { connectPostgres, openDatabase, runStore, runStoreAdmin, runStoreRecords } from "./store.js";
+import { connectPostgres, openDatabase, runStore, runStoreAdmin, runStoreRecords, runStoreTables } from "./store.js";
 import { runTail } from "./tail.js";
 import { runHolders } from "./holders.js";
 import { runPositions } from "./positions.js";
@@ -167,7 +169,7 @@ async function serve(options: ServeOptions): Promise<number> {
   }
 }
 
-async function store<O extends StoreOptions | StoreRecordsOptions>(
+async function store<O extends StoreOptions | StoreRecordsOptions | StoreTablesOptions>(
   options: O,
   run: (options: O, io: Parameters<typeof runStore>[1]) => Promise<number>,
 ): Promise<number> {
@@ -599,17 +601,19 @@ async function monitor(options: MonitorOptions): Promise<number> {
   }
 }
 
-async function suiSource(options: CodegenOptions): Promise<string> {
+type Generate = (extra?: GenerateOptions) => Promise<string>;
+
+/** `generateEventTypes` over `modules`, read from the endpoint's chain. */
+async function generator(endpoint: Endpoint, modules: ModuleRef[]): Promise<Generate> {
+  if (endpoint.chain !== "sui") {
+    const { load, list } = aptosCodegenLoader(aptosConfig(endpoint));
+    return (extra) => generateEventTypes(modules, load, { ...extra, list });
+  }
   const [{ SuiGrpcClient }, { networks: suiNetworks }] = await loadSui();
-  const preset = suiNetworks[options.network as SuiNetworkPreset["network"]];
-  const grpc = new SuiGrpcClient({ ...preset, ...(options.nodeUrl !== undefined && { baseUrl: options.nodeUrl }) });
+  const preset = suiNetworks[endpoint.network as SuiNetworkPreset["network"]];
+  const grpc = new SuiGrpcClient({ ...preset, ...(endpoint.nodeUrl !== undefined && { baseUrl: endpoint.nodeUrl }) });
   const { targets, load } = suiCodegen(grpc.movePackageService);
-  return generateEventTypes(await targets(options.modules), load, {
-    dialect: SUI_DIALECT,
-    validators: options.validators === true,
-    arbitraries: options.arbitraries === true,
-    ...(options.sql !== undefined && { tables: sqlTables(options.sql) }),
-  });
+  return async (extra) => generateEventTypes(await targets(modules), load, { ...extra, dialect: SUI_DIALECT });
 }
 
 async function write(options: CodegenOptions, source: string): Promise<number> {
@@ -625,11 +629,9 @@ async function write(options: CodegenOptions, source: string): Promise<number> {
 }
 
 async function codegen(options: CodegenOptions): Promise<number> {
-  if (options.chain === "sui") return write(options, await suiSource(options));
-  const { load, list } = aptosCodegenLoader(aptosConfig(options));
+  const from = await generator(options, options.modules);
   const generate = () =>
-    generateEventTypes(options.modules, load, {
-      list,
+    from({
       validators: options.validators === true,
       arbitraries: options.arbitraries === true,
       ...(options.sql !== undefined && { tables: sqlTables(options.sql) }),
@@ -697,6 +699,14 @@ async function run(parsed: Exclude<ParsedCommand, { command: "help" }>): Promise
   if (parsed.command === "serve") return serve(parsed.options);
   if (parsed.command === "store") return store(parsed.options, runStore);
   if (parsed.command === "store-records") return store(parsed.options, runStoreRecords);
+  if (parsed.command === "store-tables") {
+    return store(parsed.options, (options, io) =>
+      runStoreTables(options, io, async () => {
+        const generate = await generator(options, options.tables);
+        return eventTablesOf((tables) => generate({ tables }));
+      }),
+    );
+  }
   if (parsed.command === "store-admin") return storeAdmin(parsed.options);
   if (parsed.command === "alert") return alert(parsed.options);
   if (parsed.command === "check") return check(parsed.options);
