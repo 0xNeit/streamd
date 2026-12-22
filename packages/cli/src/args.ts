@@ -75,6 +75,8 @@ export interface ForwardOptions extends SourceOptions {
   toVersion?: bigint;
   /** Most events per POST. */
   batchSize?: number;
+  /** Chain time over delivery time for a `toVersion` range; without it, as fast as possible. */
+  replaySpeed?: number;
 }
 
 export interface AlertOptions extends Endpoint {
@@ -553,6 +555,7 @@ const FORWARD_OPTIONS = {
   ...DELIVERY_OPTIONS,
   "to-version": { type: "string" },
   "batch-size": { type: "string" },
+  "replay-speed": { type: "string" },
   stream: { type: "string" },
   subject: { type: "string" },
   topic: { type: "string" },
@@ -1171,6 +1174,8 @@ Options:
                          tx takes a base58 digest, and --handle, --field,
                          --creation-number, --resource and --api-key are refused
   --against <url>        compare: the second node's fullnode URL (required)
+  --replay-speed <n>     forward: deliver a --to-version range at chain pace times n (1 is real
+                         time, 60 an hour a minute), one delivery per block time
   --max-pages <n>        compare: most pages read from each node (default: 10); conformance: most
                          pages walked (default: 3)
   --gateway <url>        conformance: the streamd gateway to check, its token from --token or
@@ -1608,6 +1613,17 @@ function parseForward(args: string[]): ParsedCommand {
   }
   const batchSize = integer("batch-size", values["batch-size"], 1, Number.MAX_SAFE_INTEGER);
   if (batchSize !== undefined) options.batchSize = batchSize;
+  const speed = values["replay-speed"];
+  if (speed !== undefined) {
+    if (!/^\d+(\.\d+)?$/.test(speed) || !(Number(speed) > 0) || !Number.isFinite(Number(speed))) {
+      throw new UsageError(`--replay-speed must be a positive number such as 60 or 0.5: ${speed}`);
+    }
+    if (toVersion === undefined) throw new UsageError("--replay-speed needs --to-version: only a past range can be replayed");
+    if (options.descriptor.kind === "handle") {
+      throw new UsageError("--replay-speed cannot be used with an event handle: its events carry no time");
+    }
+    options.replaySpeed = Number(speed);
+  }
   return { command: "forward", options };
 }
 
