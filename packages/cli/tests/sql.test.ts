@@ -10,7 +10,7 @@ import { normalizeAddress, StreamdError } from "@streamd/core";
 import type { EventColumn, EventTable, StreamdEvent } from "@streamd/core";
 import { PostgresEventStore } from "@streamd/store-postgres";
 import { SqliteEventStore } from "@streamd/store-sqlite";
-import { sqlTables } from "../src/sql.js";
+import { eventTablesOf, sqlTables } from "../src/sql.js";
 import { SUI_DIALECT } from "../src/sui-abi.js";
 
 const DEX = "0x00000000000000000000000000000000000000000000000000000000000cafe0";
@@ -89,6 +89,14 @@ describe("generateEventTypes sql", () => {
     });
     expect(columnsOf(tables, "shapes_boxed")).toEqual({ item: ["json", "item", false], count: ["u64", "count", false] });
     expect(columnsOf(tables, "shapes_pick")).toEqual({ variant: ["text", "__variant__", false], data: ["json", "", false] });
+  });
+
+  it("gives eventTablesOf exactly the tables codegen --sql writes, a shared name included", async () => {
+    const twins = [shapes, module(DEX, "pool", [struct("Swap", [["a", "u64"]], true)]), module(OTHER, "pool", [struct("Swap", [["b", "u8"]], true)])];
+    const targets = twins.map((a) => ({ address: a.address, module: a.name }));
+    const tables = await eventTablesOf((writer) => generateEventTypes(targets, loader(twins), { tables: writer }));
+    expect(tables).toEqual(await tablesOf(twins));
+    expect(tables.filter((t) => /^pool_swap_[0-9a-f]{8}$/.test(t.table))).toHaveLength(2);
   });
 
   it("steps field columns around standard columns and each other", async () => {

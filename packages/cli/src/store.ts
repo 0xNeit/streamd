@@ -1,10 +1,11 @@
 import { StreamdError } from "@streamd/core";
-import type { StreamdClient, Subscription } from "@streamd/core";
+import type { EventTable, StreamdClient, Subscription } from "@streamd/core";
 import {
   PostgresEventStore,
   storeEvents as storeInPostgres,
   storeSales as salesInPostgres,
   storeSwaps as swapsInPostgres,
+  storeTables as tablesInPostgres,
   storeTransfers as transfersInPostgres,
   type PostgresClient,
   type StoreEventsOptions,
@@ -14,13 +15,14 @@ import {
   storeEvents as storeInSqlite,
   storeSales as salesInSqlite,
   storeSwaps as swapsInSqlite,
+  storeTables as tablesInSqlite,
   storeTransfers as transfersInSqlite,
   type SaleClient,
   type SqliteDatabase,
   type SwapClient,
   type TransferClient,
 } from "@streamd/store-sqlite";
-import type { Endpoint, StoreAdminOptions, StoreOptions, StoreRecords, StoreRecordsOptions } from "./args.js";
+import type { Endpoint, StoreAdminOptions, StoreOptions, StoreRecords, StoreRecordsOptions, StoreTablesOptions } from "./args.js";
 import { filterPredicate } from "./filter.js";
 import { message, redactUrl, scrubber } from "./format.js";
 import { isMissingModule } from "./sui.js";
@@ -216,6 +218,38 @@ export function runStoreRecords(options: StoreRecordsOptions, io: StoreIO): Prom
       ...narrowing(options.records),
       ...(fromVersion !== undefined && { fromVersion }),
       ...(pollInterval !== undefined && { pollInterval }),
+    },
+    io,
+  );
+}
+
+/**
+ * Follows every event struct of `options.tables` into one typed table each,
+ * with the exit codes of `runStore`. `load` reads the ABIs before the database
+ * is opened, so a mistyped module leaves no empty file behind.
+ */
+export async function runStoreTables(options: StoreTablesOptions, io: StoreIO, load: () => Promise<EventTable[]>): Promise<number> {
+  const { filter, fromVersion, pollInterval } = options;
+  let tables: EventTable[];
+  try {
+    tables = await load();
+    if (tables.length === 0) throw new StreamdError("no #[event] struct in the --tables modules");
+  } catch (err) {
+    io.error(`streamd: ${message(err)}`);
+    return 1;
+  }
+  const filterName = filter === undefined ? "" : `:${JSON.stringify(filter)}`;
+  return follow(
+    options,
+    {
+      sqlite: (store, listener) => tablesInSqlite(io.client, store, tables, listener),
+      postgres: (store, listener) => tablesInPostgres(io.client, store, tables, listener),
+    },
+    {
+      name: options.name ?? `${networkName(options)}:${JSON.stringify(options.tables)}${filterName}`,
+      ...(fromVersion !== undefined && { fromVersion }),
+      ...(pollInterval !== undefined && { pollInterval }),
+      ...(filter !== undefined && { where: filterPredicate(filter) }),
     },
     io,
   );

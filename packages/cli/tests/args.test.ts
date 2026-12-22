@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { parseCommand, parseTime, UsageError } from "../src/args.js";
 import { parseKafkaUrl } from "../src/kafka.js";
-import type { AlertOptions, MonitorOptions, ServeOptions, StoreOptions, StoreRecordsOptions, ForwardOptions, TailOptions } from "../src/args.js";
+import type { AlertOptions, MonitorOptions, ServeOptions, StoreOptions, StoreRecordsOptions, StoreTablesOptions, ForwardOptions, TailOptions } from "../src/args.js";
 
 const ADDR = "0x1";
 const LONG_ADDR = `0x${"0".repeat(63)}1`;
@@ -690,6 +690,39 @@ describe("parseCommand store --records", () => {
 
   it("still needs a database", () => {
     expect(() => parseCommand(["store", "--records", "swaps"])).toThrow(/store needs --db <file> or --postgres <url>/);
+  });
+});
+
+describe("parseCommand store --tables", () => {
+  function tables(...argv: string[]): StoreTablesOptions {
+    const parsed = parseCommand(["store", ...argv]);
+    if (parsed.command !== "store-tables") throw new Error("expected a store-tables command");
+    return parsed.options;
+  }
+
+  it("takes modules and whole addresses with the store and filter flags", () => {
+    expect(tables("--db", "e.db", "--tables", "0x1::coin", "--tables", "0x4")).toEqual({
+      network: "mainnet",
+      db: "e.db",
+      tables: [{ address: "0x1", module: "coin" }, { address: "0x4" }],
+    });
+    expect(
+      tables("--postgres", "postgres://h/db", "--tables", "0x1::coin", "--from-version", "5", "--poll-interval", "9", "--name", "c", "--where", "amount>1"),
+    ).toMatchObject({ postgres: "postgres://h/db", fromVersion: 5n, pollInterval: 9, name: "c", filter: {} });
+    expect(tables("--chain", "sui", "--db", "e.db", "--tables", "0x2::coin")).toMatchObject({ chain: "sui" });
+  });
+
+  it.each([
+    [[TYPE], /--tables takes no event types/],
+    [["--records", "transfers"], /--records cannot be combined with --tables/],
+    [["--account", ADDR], /--account cannot be combined with --tables/],
+    [["--resource", "0x1::a::B"], /--resource cannot be combined with --tables/],
+    [["--asset", "0xa"], /--asset cannot be combined with --tables/],
+    [["--decode", "amount"], /--decode has no effect on --tables/],
+    [["--tables", "0x1::a::B"], /expected <address> or <address>::<module>/],
+    [["--tables", ""], /./],
+  ] as [string[], RegExp][])("rejects %j", (argv, pattern) => {
+    expect(() => parseCommand(["store", "--db", "e.db", "--tables", "0x1::coin", ...argv])).toThrow(pattern);
   });
 });
 

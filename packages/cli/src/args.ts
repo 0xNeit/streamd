@@ -122,6 +122,20 @@ export interface StoreRecordsOptions extends Endpoint {
   pollInterval?: number;
 }
 
+/** `store --tables`: every event struct of some modules into typed tables, one per struct. */
+export interface StoreTablesOptions extends Endpoint {
+  tables: ModuleRef[];
+  /** SQLite file to write; the parser sets exactly one of this and `postgres`. */
+  db?: string;
+  /** Postgres URL to write to; may carry a password, so never printed as given. */
+  postgres?: string;
+  /** Name its cursor is saved under; derived from the network, targets and filter when unset. */
+  name?: string;
+  fromVersion?: bigint;
+  pollInterval?: number;
+  filter?: CliFilter;
+}
+
 /** `store stats`, `store prune` or `store cursors`: upkeep of a database `store` writes. */
 export interface StoreAdminOptions {
   action: "stats" | "prune" | "cursors";
@@ -431,6 +445,7 @@ export type ParsedCommand =
   | { command: "alert"; options: AlertOptions }
   | { command: "store"; options: StoreOptions }
   | { command: "store-records"; options: StoreRecordsOptions }
+  | { command: "store-tables"; options: StoreTablesOptions }
   | { command: "store-admin"; options: StoreAdminOptions }
   | { command: "check"; options: CheckOptions }
   | { command: "record"; options: RecordOptions }
@@ -544,6 +559,7 @@ const STORE_OPTIONS = {
   postgres: { type: "string" },
   name: { type: "string" },
   records: { type: "string" },
+  tables: { type: "string", multiple: true },
   asset: { type: "string" },
   protocol: { type: "string", multiple: true },
   marketplace: { type: "string", multiple: true },
@@ -848,6 +864,7 @@ export const USAGE = `Usage:
   streamd store --db <file> --account <address> [...]
   streamd store --postgres <url> [options] <eventType>...
   streamd store (--db <file> | --postgres <url>) --records <transfers|swaps|sales> [options]
+  streamd store (--db <file> | --postgres <url>) --tables <address>[::<module>]... [options]
   streamd store stats (--db <file> | --postgres <url>) [--by-type]
   streamd store prune (--db <file> | --postgres <url>) --before <version> [--yes]
   streamd store cursors (--db <file> | --postgres <url>) [--delete <name>]
@@ -1076,6 +1093,8 @@ Options:
   --name <name>          store: name its cursor is saved under (default: the network and descriptor)
   --records <kind>       store: follow transfers, swaps or sales records instead of events, with that
                          command's narrowing flags; swaps and sales are Aptos only
+  --tables <target>      store: write every event of a module, or of each module at an address, into one
+                         typed table per event struct, as codegen --sql names them; repeatable
   --by-type              store stats: also count events per type
   --before <version>     store prune: delete events and records below this version
   --yes                  store prune: delete for real (default: report what it would do)
@@ -1717,6 +1736,29 @@ function parseStoreRecords(values: StoreFlags, positionals: string[]): ParsedCom
   return { command: "store-records", options };
 }
 
+const DESCRIPTOR_FLAGS = ["account", "handle", "field", "resource", "creation-number"] as const;
+
+function parseStoreTables(values: StoreFlags, positionals: string[]): ParsedCommand {
+  if (positionals.length > 0) throw new UsageError(`--tables takes no event types: ${positionals[0]}`);
+  for (const flag of ["records", ...DESCRIPTOR_FLAGS, ...RECORD_ONLY_FLAGS] as const) {
+    if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --tables`);
+  }
+  if (values.decode !== undefined) throw new UsageError("--decode has no effect on --tables, whose columns are already typed");
+  const sui = chain(values.chain);
+  const options: StoreTablesOptions = {
+    ...endpoint(values, sui),
+    tables: values.tables!.map((target) => moduleRef(target, sui)),
+    ...database(values.db, values.postgres),
+  };
+  withKey(options, values["api-key"]);
+  const fromVersion = version(values["from-version"]);
+  const pollInterval = integer("poll-interval", values["poll-interval"], 0, MAX_TIMEOUT);
+  if (fromVersion !== undefined) options.fromVersion = fromVersion;
+  if (pollInterval !== undefined) options.pollInterval = pollInterval;
+  if (values.name !== undefined) options.name = values.name;
+  return { command: "store-tables", options: withFilter(options, values) };
+}
+
 function parseStore(args: string[]): ParsedCommand {
   const [first, ...rest] = args;
   if (first === "stats" || first === "prune" || first === "cursors") return parseStoreAdmin(first, rest);
@@ -1724,6 +1766,7 @@ function parseStore(args: string[]): ParsedCommand {
   if (values.help) return { command: "help" };
   const target = database(values.db, values.postgres);
   if (values.name === "") throw new UsageError("--name must not be empty");
+  if (values.tables !== undefined) return parseStoreTables(values, positionals);
   if (values.records !== undefined) return parseStoreRecords(values, positionals);
   for (const flag of RECORD_ONLY_FLAGS) {
     if (values[flag] !== undefined) throw new UsageError(`--${flag} needs --records`);
