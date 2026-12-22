@@ -59,7 +59,7 @@ export function aptosConfig(options: Pick<Endpoint, "network" | "nodeUrl" | "api
   });
 }
 
-type HeadAdapter = EventAdapter & { getHeadVersion(): Promise<bigint> };
+type HeadAdapter = EventAdapter & Required<Pick<EventAdapter, "getHeadVersion">>;
 
 /**
  * `first` itself, or reads spread over it and `others` through `PoolAdapter`,

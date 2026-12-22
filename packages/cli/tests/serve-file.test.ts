@@ -87,6 +87,27 @@ describe("serve --from-file", () => {
     expect(await child.exited).toBe(0);
   });
 
+  it("feeds a forward of a closed range, and a grouped tail, through --gateway", async () => {
+    const child = start(file("range.jsonl", [ev(1), ev(2), ev(3), { ...ev(3), eventIndex: 1 }].map(serializeEvent).join("\n")));
+    const bodies: { version: string }[][] = [];
+    const hook = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (r) => (bodies.push((await r.json()) as { version: string }[]), new Response()) });
+    const cli = (...args: string[]) => Bun.spawn([process.execPath, MAIN, ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, STREAMD_GATEWAY_TOKEN: "" } });
+    try {
+      const url = /http:\/\/\S+/.exec(await until(child.stderr, (text) => text.includes("\n")))![0];
+      const to = `http://127.0.0.1:${hook.port}/`;
+      const forward = cli("forward", "--gateway", url, "--to", to, "--from-version", "1", "--to-version", "2", TYPE);
+      const [err, code] = await Promise.all([new Response(forward.stderr).text(), forward.exited]);
+      expect([code, err]).toEqual([0, expect.not.stringContaining("cannot")]);
+      expect(bodies.flat().map((e) => e.version)).toEqual(["1", "2"]);
+      const tail = cli("tail", "--gateway", url, "--by-transaction", "--limit", "3", "--from-version", "1", TYPE);
+      const out = await new Response(tail.stdout).text();
+      expect(out.trim().split("\n").map((line) => (JSON.parse(line) as { events: unknown[] }).events.length)).toEqual([1, 1, 2]);
+    } finally {
+      child.kill("SIGTERM");
+      await hook.stop(true);
+    }
+  });
+
   it.each([
     ["a line it cannot read", () => file("bad.jsonl", `${serializeEvent(ev(1))}\nnot json\n`), /cannot serve .*bad\.jsonl: Line 2: /],
     ["a missing file", () => join(dir, "none.jsonl"), /cannot serve .*none\.jsonl: ENOENT/],

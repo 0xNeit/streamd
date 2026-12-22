@@ -111,7 +111,6 @@ function parse(argv: string[]): ParsedCommand | undefined {
   }
 }
 
-/** The endpoint's chain, a client over it, and a signal that the first SIGINT or a SIGTERM aborts. */
 /** Aborts on SIGTERM or the first SIGINT, to stop cleanly; a second SIGINT means stop now. */
 function interruptible(): AbortController {
   const controller = new AbortController();
@@ -120,6 +119,7 @@ function interruptible(): AbortController {
   return controller;
 }
 
+/** The endpoint's chain, a client over it, and a signal that the first SIGINT or a SIGTERM aborts. */
 async function setup(endpoint: Endpoint, cache?: CachingAdapterOptions, counts = stats) {
   const controller = interruptible();
   const chain = await chainFor(endpoint, cache, counts);
@@ -133,7 +133,7 @@ async function forward(options: ForwardOptions): Promise<number> {
       client,
       error: (message) => process.stderr.write(`${message}\n`),
       signal: controller.signal,
-      headVersion: () => chain.adapter().getHeadVersion(),
+      headVersion: () => chain.adapter().getHeadVersion(options.descriptor),
     });
   } finally {
     client.destroy();
@@ -161,11 +161,12 @@ async function backtest(options: BacktestOptions): Promise<number> {
   const rules = loadRules(options);
   if (rules === undefined) return 1;
   // In memory only: rules over one descriptor read the same range, so later ones reuse its settled pages.
-  const { client, controller } = await setup(options, {});
+  const { chain, client, controller } = await setup(options, {});
   const out = stdout(controller);
   try {
     const code = await runBacktest(options, rules, {
       client,
+      headVersion: (descriptor) => chain.adapter().getHeadVersion(descriptor),
       write: out.write,
       error: (message) => process.stderr.write(`${message}\n`),
       signal: controller.signal,

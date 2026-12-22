@@ -1,6 +1,6 @@
 import { count, serializeAlert, sum } from "@streamd/core";
 import type { AptosClient, SaleMarketplace, SwapProtocol } from "@streamd/aptos";
-import type { AlertPayload, EventFilter, Fold, StreamdClient, StreamdEvent, Subscription, SubscriptionOptions } from "@streamd/core";
+import type { AlertPayload, EventDescriptor, EventFilter, Fold, StreamdClient, StreamdEvent, Subscription, SubscriptionOptions } from "@streamd/core";
 import type { AlertRule, AlertSource, Anomaly } from "./alert-rules.js";
 import { band, decimal, outside } from "./anomaly.js";
 import type { Band } from "./anomaly.js";
@@ -440,6 +440,8 @@ export type BacktestClient = Pick<StreamdClient, "iterateEvents"> & Partial<Pick
 
 export interface BacktestIO {
   client: BacktestClient;
+  /** The newest version, read once for a range that ends at the head. */
+  headVersion(descriptor: EventDescriptor): Promise<bigint>;
   /** Writes one output line; a returned promise is awaited, for backpressure. */
   write(line: string): void | Promise<void>;
   /** Reports one diagnostic message, without a trailing newline. */
@@ -449,6 +451,7 @@ export interface BacktestIO {
 }
 
 const RETRIES = 5;
+const ANY_DESCRIPTOR: EventDescriptor = { kind: "module", eventType: "0x1::fungible_asset::Deposit" };
 
 /** What `followSource` follows, over a closed range. */
 function readSource(client: BacktestClient, source: AlertSource, filter: EventFilter): AsyncIterable<StreamdEvent> {
@@ -479,7 +482,16 @@ function readSource(client: BacktestClient, source: AlertSource, filter: EventFi
  * timestamp.
  */
 export async function runBacktest(options: BacktestOptions, rules: readonly AlertRule[], io: BacktestIO): Promise<number> {
-  const { fromVersion, fromTime, toVersion } = options;
+  const { fromVersion, fromTime } = options;
+  let toVersion: bigint;
+  try {
+    // Once, so every rule covers the same range and later ones reuse its pages. A record rule names no descriptor.
+    toVersion = options.toVersion === "head" ? await io.headVersion(rules[0]?.descriptor ?? ANY_DESCRIPTOR) : options.toVersion;
+  } catch (err) {
+    if (io.signal.aborted) return 0;
+    io.error(`streamd: cannot read the head version: ${message(err)}`);
+    return 1;
+  }
   for (const rule of rules) {
     const entry = measure(rule);
     const name = JSON.stringify(rule.name);

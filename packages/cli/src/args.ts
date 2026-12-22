@@ -1266,8 +1266,8 @@ Options:
                          decimal strings
   --validators           codegen: also write an is<Type> runtime check per type
   --arbitraries          codegen: also write an arbitrary<Type>(rng) random payload generator
-  --json-schema          codegen: write a JSON Schema of the events instead of TypeScript
                          per type, a seeded streamdRng and streamdEvent for MemoryAdapter
+  --json-schema          codegen: write a JSON Schema of the events instead of TypeScript
   --sql <dialect>        codegen: also write streamdTables, a table per event type with a
                          column per field, and streamdSchema, its sqlite or postgres DDL;
                          storeTables in @streamd/store-sqlite or -postgres fills them
@@ -1692,7 +1692,8 @@ function parseTail(args: string[]): ParsedCommand {
     // It answers each descriptor from a page read at its own time, so a merge could cut a transaction in two.
     throw new UsageError("--and cannot be combined with --gateway on tail: a gateway reads each descriptor apart");
   }
-  withGateway(options, values, options.cursorFile !== undefined);
+  // A topic page does not say whether it ends inside a transaction, so grouping reads through the node.
+  withGateway(options, values, options.cursorFile !== undefined || values["by-transaction"] === true);
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);

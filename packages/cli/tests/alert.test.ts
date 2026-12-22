@@ -7,7 +7,7 @@ import { AptosClient } from "@streamd/aptos";
 import { MemoryAdapter, StreamdClient, parseAlert, parseEvent, serializeAlert, verifyWebhook } from "@streamd/core";
 import type { EventAdapter, StreamdEvent } from "@streamd/core";
 import { advance, alertBody, runAlert, runBacktest } from "../src/alert.js";
-import type { AlertIO, BacktestClient } from "../src/alert.js";
+import type { AlertIO, BacktestClient, BacktestIO } from "../src/alert.js";
 import { parseRules } from "../src/alert-rules.js";
 import { band } from "../src/anomaly.js";
 import type { AlertOptions } from "../src/args.js";
@@ -633,11 +633,12 @@ describe("runAlert over record sources", () => {
 });
 
 describe("runBacktest", () => {
-  async function backtest(client: BacktestClient, list: ReturnType<typeof rules>, range: { fromVersion?: bigint; toVersion?: bigint } = {}, signal = new AbortController().signal) {
+  async function backtest(client: BacktestClient, list: ReturnType<typeof rules>, range: { fromVersion?: bigint; toVersion?: bigint } = {}, signal = new AbortController().signal, headVersion: BacktestIO["headVersion"] = async () => 1_000n) {
     const lines: string[] = [];
     const errors: string[] = [];
     const code = await runBacktest({ network: "mainnet", rules: "rules.json", fromVersion: 0n, toVersion: "head", ...range }, list, {
       client,
+      headVersion,
       write: (l) => void lines.push(l),
       error: (m) => void errors.push(m),
       signal,
@@ -667,6 +668,23 @@ describe("runBacktest", () => {
     const fired = (name: string) => received.filter((r) => r.body.rule === name).length;
     expect(dry.errors).toEqual([summary("burst", 12, fired("burst")), summary("total", 12, fired("total")), summary("odd", 12, fired("odd"), 5)]);
     expect(fired("odd")).toBeGreaterThan(0);
+  });
+
+  it("gives every rule the range that ended at the head when the run began", async () => {
+    const adapter = new MemoryAdapter([ev(1, T0), ev(2, T0 + 1n)]);
+    let reads = 0;
+    const head = async () => {
+      reads++;
+      const newest = await adapter.getHeadVersion();
+      adapter.push(ev(3, T0 + 2n));
+      return newest;
+    };
+    const list = rules(rule("a", { count: 9 }), rule("b", { count: 9 }));
+    const { errors } = await backtest(new StreamdClient({ adapter }), list, {}, undefined, head);
+    expect(errors).toEqual([summary("a", 2, 0), summary("b", 2, 0)]);
+    expect(reads).toBe(1);
+    const failed = await backtest(new StreamdClient({ adapter }), list, {}, undefined, async () => Promise.reject(new Error("down")));
+    expect([failed.code, failed.errors]).toEqual([1, ["streamd: cannot read the head version: down"]]);
   });
 
   it("reads only the range, and applies where before counting", async () => {
@@ -701,7 +719,7 @@ describe("runBacktest", () => {
     ));
     expect(code).toBe(0);
     expect(lines.map((l) => (JSON.parse(l) as Alert).rule)).toEqual(["t", "w", "s"]);
-    expect(seen).toMatchObject([{ asset: "0xa", account: "0x1", toVersion: "head" }, { protocol: ["hyperion"], asset: "0xa" }, { marketplace: ["wapal"], token: "0xb" }]);
+    expect(seen).toMatchObject([{ asset: "0xa", account: "0x1", toVersion: 1000n }, { protocol: ["hyperion"], asset: "0xa" }, { marketplace: ["wapal"], token: "0xb" }]);
   });
 
   it("skips a field that does not sum, and stops on a missing timestamp or a failed read", async () => {

@@ -2622,7 +2622,7 @@ describe("parseCommand --gateway", () => {
 
   it("leaves the shared topic where it could not follow one whole", () => {
     expect(() => parseCommand(["tail", "--gateway", URL_, "--by-transaction", TYPE, "--and", "0x1::coin::CoinWithdraw"])).toThrow(/--and cannot be combined with --gateway on tail/);
-    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE]).durable).toBeUndefined();
+    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE]).durable).toBe(true);
     expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10001", TYPE]).durable).toBe(true);
     expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "10000", TYPE]).durable).toBeUndefined();
   });
