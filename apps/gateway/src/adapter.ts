@@ -1,4 +1,4 @@
-import { StreamdError, StreamdNetworkError, descriptorKey, isObject, parsePage, parseRetryAfter } from "@streamd/core";
+import { StreamdError, StreamdNetworkError, isObject, parsePage, parseRetryAfter } from "@streamd/core";
 import type { EventAdapter, EventDescriptor, EventPage, FetchOptions } from "@streamd/core";
 import { fromWireError, toJson } from "./wire.js";
 
@@ -11,8 +11,8 @@ export interface GatewayAdapterOptions {
   token?: string;
   /**
    * Set it when a cursor is saved and resumed later. A walk with no start then
-   * begins at the head version and reads through the gateway's node, since a
-   * live topic's cursor is lost once the gateway restarts or drops the topic.
+   * reads through the gateway's node, starting where that node starts one, since
+   * a live topic's cursor is lost once the gateway restarts or drops the topic.
    */
   durable?: boolean;
   /** Defaults to the global `fetch`. */
@@ -30,8 +30,7 @@ export class GatewayAdapter implements EventAdapter {
   private readonly base: string;
   private readonly token?: string;
   private readonly fetchFn: Fetch;
-  /** Under `durable`, the head each walk with no start began at, so asking again before a cursor skips nothing. */
-  private readonly starts?: Map<string, bigint>;
+  private readonly durable: boolean;
 
   constructor(options: GatewayAdapterOptions) {
     let url: URL;
@@ -43,22 +42,12 @@ export class GatewayAdapter implements EventAdapter {
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new StreamdError(`Not an http(s) gateway URL: ${options.url}`);
     this.base = url.href.replace(/\/+$/, "");
     this.token = options.token;
-    if (options.durable === true) this.starts = new Map();
+    this.durable = options.durable === true;
     this.fetchFn = options.fetch ?? ((url, init) => fetch(url, init));
   }
 
   async fetchEvents(descriptor: EventDescriptor, options: FetchOptions): Promise<EventPage> {
-    return parsePage(await this.call("fetch", { descriptor, options: await this.startOf(descriptor, options) }));
-  }
-
-  private async startOf(descriptor: EventDescriptor, options: FetchOptions): Promise<FetchOptions> {
-    const { starts } = this;
-    const { cursor, fromVersion, toVersion, offset, orderBy } = options;
-    if (starts === undefined || [cursor, fromVersion, toVersion, offset].some((v) => v !== undefined) || orderBy === "desc") return options;
-    const key = descriptorKey(descriptor) ?? "";
-    let head = starts.get(key);
-    if (head === undefined) starts.set(key, (head = await this.getHeadVersion(descriptor)));
-    return { ...options, fromVersion: head };
+    return parsePage(await this.call("fetch", { descriptor, options, ...(this.durable && { durable: true }) }));
   }
 
   async getHeadVersion(descriptor: EventDescriptor): Promise<bigint> {

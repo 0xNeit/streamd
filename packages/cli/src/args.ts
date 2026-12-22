@@ -1679,7 +1679,8 @@ function parseTail(args: string[]): ParsedCommand {
     }
     options.format = values.format;
   }
-  withGateway(options, values, options.cursorFile !== undefined);
+  // Topics are polled apart, so merging them could cut a transaction in two.
+  withGateway(options, values, options.cursorFile !== undefined || more.length > 0);
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
@@ -1896,6 +1897,11 @@ interface GatewayFlags {
   [flag: string]: unknown;
 }
 
+/** The most events a gateway serves per page. */
+const MAX_GATEWAY_PAGE = 1000;
+/** The slowest poll, in ms, that follows a gateway's topic. */
+const MAX_TOPIC_POLL = 30_000;
+
 /** What a gateway decides for itself or does not serve, and why. */
 const GATEWAY_REFUSES: Record<string, string> = {
   network: "which has a node of its own",
@@ -1923,14 +1929,19 @@ function withGateway(options: Endpoint, values: GatewayFlags, durable = false): 
   const url = httpUrl(gateway);
   if (url === undefined) throw new UsageError("--gateway must be an http or https URL");
   if (url.username !== "" || url.password !== "") throw new UsageError("--gateway must not carry credentials: pass the token with --token");
+  if (url.search !== "" || url.hash !== "") throw new UsageError("--gateway must not carry a query or fragment: pass the token with --token");
   for (const [flag, why] of Object.entries(GATEWAY_REFUSES)) {
     if (values[flag] !== undefined) throw new UsageError(`--${flag} cannot be combined with --gateway, ${why}`);
   }
   if (token === "") throw new UsageError("--token must not be empty");
   options.gateway = gateway;
   const given = token ?? (process.env[TOKEN_ENV] || undefined);
+  // fetch refuses a header it cannot send with an error that prints it.
+  if (given !== undefined && !/^[\x21-\x7e]+$/.test(given)) throw new UsageError("the gateway token must be printable ASCII with no spaces");
   if (given !== undefined) options.token = given;
-  if (durable) options.durable = true;
+  if (Number(values["batch-size"]) > MAX_GATEWAY_PAGE) throw new UsageError(`--batch-size is at most ${MAX_GATEWAY_PAGE} with --gateway`);
+  // A topic is dropped a minute after its last read, so a slower walk could not follow one.
+  if (durable || Number(values["poll-interval"]) > MAX_TOPIC_POLL) options.durable = true;
   // One read from the environment is for a node, and none is reached.
   delete options.apiKey;
   return true;

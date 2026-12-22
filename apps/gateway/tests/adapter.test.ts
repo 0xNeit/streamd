@@ -46,25 +46,44 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
 }
 
 describe("GatewayAdapter durable", () => {
+  const durable = (gateway: Gateway) =>
+    new GatewayAdapter({ url: "http://localhost/", durable: true, fetch: async (url, init) => (await gateway.fetch(new Request(url, init)))! });
+
   it("resumes a walk that had no start on a restarted gateway, where a topic's cursor is gone", async () => {
     const source = new CountingAdapter();
     source.push(ev(1), ev(2));
     const first = setup({}, source).gateway;
-    const durable = (gateway: Gateway) =>
-      new GatewayAdapter({ url: "http://localhost/", durable: true, fetch: async (url, init) => (await gateway.fetch(new Request(url, init)))! });
-    const adapter = durable(first);
-    const page = await adapter.fetchEvents(PINGS, { limit: 10 });
-    expect(page.events.map((e) => e.version)).toEqual([2n]);
-    source.push(ev(3));
-    // Past the poll interval the gateway shares identical reads for.
-    await Bun.sleep(20);
-    // Asked again with no cursor, the start stays where it was.
-    expect((await adapter.fetchEvents(PINGS, { limit: 10 })).events.map((e) => e.version)).toEqual([2n, 3n]);
+    const page = await durable(first).fetchEvents(PINGS, { limit: 10 });
+    expect(first.status().topics).toEqual([]);
     const topic = await through(first).fetchEvents(PINGS, { limit: 10 });
     first.close();
+    source.push(ev(3));
     const second = setup({}, source).gateway;
     expect((await durable(second).fetchEvents(PINGS, { cursor: page.nextCursor })).events.map((e) => e.version)).toEqual([3n]);
     expect(await failure(through(second).fetchEvents(PINGS, { cursor: topic.nextCursor }))).toMatchObject({ statusCode: 410 });
+  });
+
+  it("leaves the start of every walk to the source, which alone knows how to begin at the end of a history", async () => {
+    // As a node serves an account: no start is its newest, and a fromVersion walks from the oldest.
+    const asked: unknown[] = [];
+    const source = new CountingAdapter();
+    source.fetchEvents = async (_d, { cursor, fromVersion }) => {
+      asked.push({ cursor, fromVersion });
+      return { events: [], nextCursor: "9000", hasMore: false };
+    };
+    const adapter = durable(setup({}, source).gateway);
+    const account = { kind: "account", accountAddress: "0x5" } as const;
+    const { nextCursor } = await adapter.fetchEvents(account, {});
+    await adapter.fetchEvents(account, { cursor: nextCursor });
+    await adapter.fetchEvents(account, {});
+    expect(asked).toEqual([{ cursor: undefined, fromVersion: undefined }, { cursor: "9000", fromVersion: undefined }, { cursor: undefined, fromVersion: undefined }]);
+  });
+
+  it("refuses a durable that is not a boolean", async () => {
+    const { gateway } = setup();
+    const body = JSON.stringify({ descriptor: PINGS, options: {}, durable: "yes" });
+    const response = await gateway.fetch(new Request("http://localhost/v1/fetch", { method: "POST", headers: { "content-type": "application/json" }, body }));
+    expect(response!.status).toBe(400);
   });
 });
 

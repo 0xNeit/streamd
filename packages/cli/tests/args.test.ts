@@ -2615,6 +2615,22 @@ describe("parseCommand --gateway", () => {
     expect(optionsOf(["tail", "--chain", "sui", "--gateway", URL_, "0x2::a::B"])).toMatchObject({ chain: "sui", gateway: URL_ });
   });
 
+  it("leaves the shared topic where it could not follow one whole", () => {
+    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE, "--and", "0x1::coin::CoinWithdraw"]).durable).toBe(true);
+    expect(optionsOf(["tail", "--gateway", URL_, "--by-transaction", TYPE]).durable).toBeUndefined();
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "90000", TYPE]).durable).toBe(true);
+    expect(optionsOf(["tail", "--gateway", URL_, "--poll-interval", "30000", TYPE]).durable).toBeUndefined();
+  });
+
+  it("refuses a URL, token or page size that could only fail later", () => {
+    expect(() => parseCommand(["tail", "--gateway", `${URL_}/?access_token=abc`, TYPE])).toThrow(/query or fragment/);
+    for (const token of ["SEC\nRET", "two words"]) {
+      expect(() => parseCommand(["tail", "--gateway", URL_, "--token", token, TYPE])).toThrow(/^the gateway token must be printable ASCII with no spaces$/);
+    }
+    expect(() => parseCommand([...commands[2]!, "--gateway", URL_, "--batch-size", "1001"])).toThrow(/at most 1000/);
+    expect(optionsOf([...commands[2]!, "--gateway", URL_, "--batch-size", "1000"]).batchSize).toBe(1000);
+  });
+
   it("refuses what only a node serves, and never prints the URL or token", () => {
     const refused = [["--network", "testnet"], ["--node-url", "http://n"], ["--api-key", "k"], ["--archive", "http://a"], ["--stats"], ["--from-time", "1h"]];
     for (const command of commands) {

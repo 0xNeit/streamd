@@ -6603,17 +6603,20 @@ STREAMD_GATEWAY_TOKEN="$TOKEN" streamd tail --gateway http://127.0.0.1:8787 0x1:
 ```
 
 - **Sharing.** A `tail` or `watch` with no start follows the gateway's live topic, which every client
-  of the same descriptor shares. If the gateway restarts, that position is gone and the command exits `1`.
-- **Saved positions.** `forward`, `store`, and `tail` or `watch` with `--cursor-file` start at the
-  gateway's head version and read through its node, so they resume after a restart. A cursor saved
+  of the same descriptor shares. If the gateway restarts, that position is gone, and the command exits
+  `1` once its retries run out, about five minutes. A gateway follows 32 topics unless `serve` is given
+  `--max-topics`, and a `watch` takes one per address.
+- **Saved positions.** `forward`, `store`, and `tail` or `watch` with `--cursor-file` read through the
+  gateway's node instead of a topic, so they resume after a restart. So does a `tail` that merges
+  descriptors with `--and` or polls less often than every 30 seconds. A cursor saved
   through a gateway does not work against a node, or the reverse, so give each its own file.
   `store` names its cursor by the gateway's URL.
 - **Refused**, with exit `2`: the flags that name or count a node (`--network`, `--node-url`,
   `--api-key`, `--archive`, `--cache`, `--stats`), and what a gateway does not serve (`--from-time`,
   `--with-names`, `--view`, `store --records` and `--tables`). For a gateway over Sui add `--chain sui`,
   so descriptors are checked as Sui's.
-- **The token** comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and neither it nor the URL is printed.
-  A URL that carries credentials is refused.
+- **The token** comes from `--token` or `STREAMD_GATEWAY_TOKEN`, and is never printed. A URL that carries
+  credentials or a query is refused.
 
 ### Check a node or a gateway
 
@@ -6806,8 +6809,8 @@ streamd.on(descriptor, (event) => console.log(event));                    // the
 const recent = await streamd.getEvents(descriptor, { fromVersion: -1000n }); // the gateway's node
 ```
 
-Pass `durable: true` when you save the cursor and resume later. A walk with no start then begins at
-the head version and reads the gateway's node, since a topic's cursor is lost when the gateway restarts.
+Pass `durable: true` when you save the cursor and resume later. A walk with no start then reads the
+gateway's node, starting where the node would, since a topic's cursor is lost when the gateway restarts.
 
 A walk with no start follows the gateway's topic from its newest event, as its streams do,
 whatever the source would do with no start. A walk with a start, an end, an offset or
