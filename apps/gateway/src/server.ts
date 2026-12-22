@@ -2,6 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Server, WebSocketHandler } from "bun";
 import { DEFAULT_LIMIT, RequestLimiter, SharedFetches, StreamdError, StreamdNetworkError, isObject, pageJson, redactSecrets } from "@streamd/core";
 import type { EventAdapter, EventDescriptor, FetchOptions, PrometheusSource, StreamdClient } from "@streamd/core";
+import { TopicHistory } from "./history.js";
+import type { HistoryOptions } from "./history.js";
 import { METRICS_CONTENT_TYPE, renderMetrics } from "./metrics.js";
 import { Topics } from "./topics.js";
 import type { Entry, Subscriber, Topic, TopicStatus } from "./topics.js";
@@ -38,12 +40,18 @@ export interface GatewayOptions {
   buffer?: number;
   /** How long, in ms, a topic outlives its last client (default: 60000). */
   linger?: number;
-  /** Unsent bytes past which a stream is closed, to be resumed by its client (default: 1 MiB). */
+  /** Unsent bytes past which a live stream is closed, to be resumed by its client; one catching up waits instead, so give the server an idle timeout (default: 1 MiB). */
   maxQueuedBytes?: number;
   /** Interval, in ms, of the SSE keepalive comment (default: 15000). */
   keepAlive?: number;
   pollInterval?: number;
   batchSize?: number;
+  /**
+   * Keeps each topic's events and position in SQLite, so clients resume past
+   * `buffer` and across a restart. The database is the caller's to close, after
+   * the gateway, and serves one gateway at a time.
+   */
+  history?: HistoryOptions;
   /**
    * Enables `/v1/webhooks`: registered webhooks kept in `webhooks.file`, each
    * polled through `client` (at `pollInterval` unless it sets its own),
@@ -73,6 +81,8 @@ export interface SocketData {
   /** The id to resume after, read again at `open` so nothing published in between is missed. */
   after: string;
   close?: () => void;
+  /** Sends more of the backlog, once what was sent has drained. */
+  drain?: () => void;
 }
 
 export interface Gateway {
@@ -187,19 +197,27 @@ function live(options: FetchOptions): boolean {
   return cursor === undefined && fromVersion === undefined && toVersion === undefined && offset === undefined && orderBy !== "desc";
 }
 
+/** Entries read at a time for a stream that is catching up. */
+const BACKLOG_PAGE = 100;
+
 /**
- * The topic and the entries a stream starts with: none at the newest event,
- * or everything after `lastEventId`, which must still be held.
+ * What a stream still catching up is owed when its topic ends for good, at most
+ * the memory ring. With a history the topic reopens, and its client resumes.
  */
+function unsent(topic: Topic, sent: number): readonly Entry[] {
+  return topic.kept || sent >= topic.seq ? [] : (topic.read(sent, topic.seq - sent) ?? []);
+}
+
+/** The topic and where a stream starts in it: its newest event, or `lastEventId`, which must still be held. */
 function resume(topics: Topics, descriptor: EventDescriptor, lastEventId: string | null) {
   const topic = topics.open(descriptor);
-  if (lastEventId === null || lastEventId === "") return { topic, backlog: [] as Entry[] };
-  const backlog = topic.after(lastEventId);
-  if (backlog === undefined) {
+  if (lastEventId === null || lastEventId === "") return { topic, start: topic.seq };
+  const start = topic.position(lastEventId);
+  if (start === undefined) {
     topics.touch(topic);
     throw new StreamdNetworkError(`Event ${lastEventId} is no longer held; start the stream again`, 410);
   }
-  return { topic, backlog };
+  return { topic, start };
 }
 
 /**
@@ -215,6 +233,7 @@ export function createGateway(options: GatewayOptions): Gateway {
     pollInterval: options.pollInterval,
     batchSize: options.batchSize,
     onError: options.onError,
+    ...(options.history !== undefined && { history: new TopicHistory(options.history) }),
   });
   for (const name of ["maxTopics", "maxConnections", "buffer", "maxUpstreamRequests", "requestTimeout"] as const) {
     const value = options[name];
@@ -272,7 +291,9 @@ export function createGateway(options: GatewayOptions): Gateway {
     reserve();
     const descriptor = descriptorParam(url);
     const lastEventId = request.headers.get("last-event-id") ?? url.searchParams.get("lastEventId");
-    const { topic, backlog } = resume(topics, descriptor, lastEventId);
+    const { topic, start } = resume(topics, descriptor, lastEventId);
+    /** The last entry written; while it trails the topic the stream is read from the topic at its client's pace. */
+    let sent = start;
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     let open = true;
     const close = (reason?: Error) => {
@@ -290,25 +311,56 @@ export function createGateway(options: GatewayOptions): Gateway {
       }
     };
     const write = (text: string) => {
-      if (!open) return;
-      controller.enqueue(encoder.encode(text));
+      if (open) controller.enqueue(encoder.encode(text));
+    };
+    const writeEntries = (entries: readonly Entry[]) => {
+      // Moved first: enqueueing can call pull at once, which would read these again.
+      sent = entries.at(-1)!.seq;
+      write(entries.map((entry) => sseEntry(topic, entry)).join(""));
+    };
+    const catchUp = () => {
+      if (!open || sent >= topic.seq) return;
+      try {
+        const entries = topic.read(sent, BACKLOG_PAGE);
+        if (entries === undefined) close(new Error("The rest is no longer held"));
+        else writeEntries(entries);
+      } catch {
+        close(new Error("The rest could not be read; resume from the last id"));
+      }
+    };
+    const dropIfSlow = () => {
       // A client this far behind is dropped rather than buffered without bound; it resumes from the topic.
-      if ((controller.desiredSize ?? 0) < 0) close(new Error("Too slow; resume from the last id"));
+      if (open && (controller.desiredSize ?? 0) < 0) close(new Error("Too slow; resume from the last id"));
     };
     const subscriber: Subscriber = {
-      deliver: (entries) => write(entries.map((entry) => sseEntry(topic, entry)).join("")),
+      deliver: (entries) => {
+        // One still catching up reads these from the topic when it gets there.
+        if (sent !== entries[0]!.seq - 1) return;
+        writeEntries(entries);
+        dropIfSlow();
+      },
       end: (message) => {
+        const rest = unsent(topic, sent);
+        if (rest.length > 0) writeEntries(rest);
         write(`event: end\ndata: ${JSON.stringify({ message })}\n\n`);
         close();
       },
     };
     const connection: Connection = { transport: "sse", close: () => close() };
-    const ping = () => write(": keepalive\n\n");
+    const ping = () => {
+      // A stream catching up has data queued already.
+      if (sent < topic.seq) return;
+      write(": keepalive\n\n");
+      dropIfSlow();
+    };
     const body = new ReadableStream<Uint8Array>(
       {
         start(c) {
           controller = c;
+          // An id with no data sets EventSource's last id, so a client that saw no event still resumes.
+          write(`id: ${topic.id(start)}\n\n`);
         },
+        pull: catchUp,
         cancel: () => close(),
       },
       new ByteLengthQueuingStrategy({ highWaterMark: maxQueuedBytes }),
@@ -317,9 +369,6 @@ export function createGateway(options: GatewayOptions): Gateway {
     keepAlive.add(ping);
     topics.join(topic, subscriber);
     request.signal.addEventListener("abort", () => close(), { once: true });
-    // An id with no data sets EventSource's last id, so a client that saw no event still resumes.
-    write(`id: ${topic.id(backlog[0] === undefined ? topic.seq : backlog[0].seq - 1)}\n\n`);
-    if (backlog.length > 0) subscriber.deliver(backlog);
     return new Response(body, {
       headers: {
         "content-type": "text/event-stream",
@@ -344,8 +393,8 @@ export function createGateway(options: GatewayOptions): Gateway {
     if (!originAllowed(request)) return json({ error: { name: "StreamdError", message: "Origin not allowed" } }, 403);
     if (server === undefined) return json({ error: { name: "Error", message: "WebSockets need Bun.serve" } }, 501);
     reserve();
-    const { topic, backlog } = resume(topics, descriptorParam(url), url.searchParams.get("lastEventId"));
-    const after = topic.id(backlog[0] === undefined ? topic.seq : backlog[0].seq - 1);
+    const { topic, start } = resume(topics, descriptorParam(url), url.searchParams.get("lastEventId"));
+    const after = topic.id(start);
     upgrading++;
     if (server.upgrade(request, { data: { topic, after } })) return undefined;
     upgrading--;
@@ -356,21 +405,47 @@ export function createGateway(options: GatewayOptions): Gateway {
     open(ws) {
       upgrading--;
       const { topic } = ws.data;
-      const backlog = topic.after(ws.data.after);
-      if (topics.get(topic.descriptor) !== topic || backlog === undefined) {
+      const start = topic.position(ws.data.after);
+      if (topics.get(topic.descriptor) !== topic || start === undefined) {
         ws.close(4410, "Resume point no longer held; start the stream again");
         return;
       }
-      const send = (text: string) => {
-        // As for SSE: a client this far behind is dropped, to resume from the topic. A send Bun
-        // dropped (0) past its own backpressure limit would leave a gap, so it closes too.
-        if (ws.send(text) === 0 || ws.getBufferedAmount() > maxQueuedBytes) ws.close(1013, "Too slow; resume from the last id");
+      let sent = start;
+      // A send Bun dropped (0) past its own backpressure limit would leave a gap, so the socket closes.
+      const send = (entry: Entry): boolean => {
+        if (ws.send(`{"id":"${topic.id(entry.seq)}","event":${entry.line}}`) === 0) {
+          ws.close(1013, "Too slow; resume from the last id");
+          return false;
+        }
+        sent = entry.seq;
+        return true;
       };
+      const catchUp = () => {
+        while (ws.readyState === 1 && sent < topic.seq) {
+          let entries: Entry[] | undefined;
+          try {
+            entries = topic.read(sent, BACKLOG_PAGE);
+          } catch {
+            return void ws.close(1011, "The rest could not be read; resume from the last id");
+          }
+          if (entries === undefined) return void ws.close(4410, "The rest is no longer held");
+          for (const entry of entries) {
+            // Whatever is queued now brings a drain, which carries on from here.
+            if (ws.getBufferedAmount() > maxQueuedBytes / 2 || !send(entry)) return;
+          }
+        }
+      };
+      ws.data.drain = catchUp;
       const subscriber: Subscriber = {
         deliver: (entries) => {
-          for (const entry of entries) send(`{"id":"${topic.id(entry.seq)}","event":${entry.line}}`);
+          // One still catching up reads these from the topic when it gets there.
+          if (sent !== entries[0]!.seq - 1) return;
+          for (const entry of entries) if (!send(entry)) return;
+          // As for SSE: a client this far behind is dropped, to resume from the topic.
+          if (ws.getBufferedAmount() > maxQueuedBytes) ws.close(1013, "Too slow; resume from the last id");
         },
         end: (message) => {
+          for (const entry of unsent(topic, sent)) if (!send(entry)) return;
           ws.send(JSON.stringify({ end: message }));
           ws.close(1011, "Topic ended");
         },
@@ -383,9 +458,12 @@ export function createGateway(options: GatewayOptions): Gateway {
       connections.add(connection);
       topics.join(topic, subscriber);
       ws.send(JSON.stringify({ id: ws.data.after }));
-      if (backlog.length > 0) subscriber.deliver(backlog);
+      catchUp();
     },
     message() {},
+    drain(ws) {
+      ws.data.drain?.();
+    },
     close(ws) {
       ws.data.close?.();
     },
@@ -404,15 +482,17 @@ export function createGateway(options: GatewayOptions): Gateway {
       return json({ events: [], nextCursor: `t:${topic.id(topic.seq)}`, hasMore: false });
     }
     if (cursor?.startsWith("t:")) {
-      const topic = topics.get(descriptor);
-      const entries = topic?.after(cursor.slice(2));
-      if (topic === undefined || entries === undefined) {
+      const topic = topics.reopen(descriptor);
+      const start = topic?.position(cursor.slice(2));
+      const page = start === undefined ? undefined : topic!.read(start, options.limit ?? DEFAULT_LIMIT);
+      if (topic === undefined || page === undefined) {
         throw new StreamdNetworkError("This topic cursor is no longer held; start the walk again", 410);
       }
       topics.touch(topic);
-      const page = entries.slice(0, options.limit ?? DEFAULT_LIMIT);
+      const failure = page.length === 0 ? topics.failure(topic) : undefined;
+      if (failure !== undefined) throw new StreamdNetworkError(`This topic stopped and is being tried again: ${failure}`, 503);
       const next = page.length === 0 ? cursor : `t:${topic.id(page.at(-1)!.seq)}`;
-      const body = `{"events":[${page.map((e) => e.line).join(",")}],"nextCursor":${JSON.stringify(next)},"hasMore":${entries.length > page.length}}`;
+      const body = `{"events":[${page.map((e) => e.line).join(",")}],"nextCursor":${JSON.stringify(next)},"hasMore":${(page.at(-1)?.seq ?? topic.seq) < topic.seq}}`;
       return new Response(body, { headers: { "content-type": "application/json" } });
     }
     if (cursor !== undefined && !cursor.startsWith("u:")) throw new StreamdError("Not a gateway cursor");

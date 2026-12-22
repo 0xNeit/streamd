@@ -50,7 +50,7 @@ import { runAlert, runBacktest } from "./alert.js";
 import { parseRules } from "./alert-rules.js";
 import type { AlertRule } from "./alert-rules.js";
 import { runBalances } from "./balances.js";
-import { openCache } from "./cache.js";
+import { cacheNamespace, openCache } from "./cache.js";
 import type { PageCache } from "./cache.js";
 import { aptosCodegenLoader, aptosConfig, chainFor, gatewayAdapter, resourceReader } from "./chain.js";
 import { runCheck } from "./check.js";
@@ -62,6 +62,7 @@ import { runCodegenWatch } from "./codegen-watch.js";
 import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
 import { generateEventTypes, generateJsonSchema } from "@streamd/codegen";
+import type { HistoryDatabase } from "@streamd/gateway";
 import { MemoryAdapter, StreamdClient } from "@streamd/core";
 import type { CachingAdapterOptions } from "@streamd/core";
 import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
@@ -84,6 +85,7 @@ import { runServe } from "./serve.js";
 import { eventTablesOf, sqlTables } from "./sql.js";
 import { RequestStats, onStatsSignal } from "./stats.js";
 import { connectPostgres, openDatabase, runStore, runStoreAdmin, runStoreRecords, runStoreTables } from "./store.js";
+import type { OpenDatabase } from "./store.js";
 import { runTail } from "./tail.js";
 import { runHolders } from "./holders.js";
 import { runPositions } from "./positions.js";
@@ -212,10 +214,22 @@ async function serve(options: ServeOptions): Promise<number> {
   if (options.fromFile !== undefined) return serveFile(options, options.fromFile);
   // Always counted, for /metrics; the --stats counts when given, so both report the same calls.
   const counts = stats ?? new RequestStats();
+  let db: OpenDatabase | undefined;
+  if (options.db !== undefined) {
+    try {
+      db = await openDatabase(options.db);
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    } catch (err) {
+      process.stderr.write(`streamd: cannot open ${options.db}: ${message(err)}\n`);
+      return 1;
+    }
+  }
   const { chain, client, controller } = await setup(options, undefined, counts);
   try {
     return await runServe(options, {
       client,
+      // The chain is named because cacheNamespace, made for a cache Sui never uses, assumes Aptos.
+      ...(db !== undefined && { history: { db: db as HistoryDatabase, source: `${options.chain ?? "aptos"} ${cacheNamespace(options)}` } }),
       adapter: chain.adapter(),
       metrics: () => counts.sources(),
       error: (message) => process.stderr.write(`${message}\n`),
@@ -223,6 +237,7 @@ async function serve(options: ServeOptions): Promise<number> {
     });
   } finally {
     client.destroy();
+    db?.close?.();
   }
 }
 

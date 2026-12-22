@@ -126,6 +126,26 @@ describe("SSE streams", () => {
     await expect(response.text()).rejects.toThrow();
   });
 
+  it("feeds a resuming client a backlog many times maxQueuedBytes, then follows live", async () => {
+    const adapter = new CountingAdapter();
+    const gateway = setup({ maxQueuedBytes: 2000, keepAlive: 1 }, adapter);
+    const holding = reader(await call(gateway, new Request(eventsUrl())));
+    await waitFor(() => holding.text.startsWith("id: "));
+    const start = /^id: (\S+)/.exec(holding.text)![1]!;
+    adapter.push(...Array.from({ length: 900 }, (_, i) => ev(i + 1)));
+    await waitFor(() => gateway.status().topics[0]?.buffered === 900);
+    const response = await call(gateway, new Request(eventsUrl(PINGS, `&lastEventId=${start}`)));
+    // Nothing reads yet: the stream waits rather than being dropped, even as events arrive.
+    adapter.push(ev(901));
+    await waitFor(() => gateway.status().topics[0]?.buffered === 901);
+    await Bun.sleep(20);
+    const stream = reader(response);
+    await waitFor(() => stream.frames().length === 901);
+    adapter.push(ev(902));
+    await waitFor(() => stream.frames().length === 902);
+    expect(stream.frames().map((f) => Number(f.version))).toEqual(Array.from({ length: 902 }, (_, i) => i + 1));
+  });
+
   it("sends keepalive comments", async () => {
     const gateway = setup({ keepAlive: 10 });
     const stream = reader(await call(gateway, new Request(eventsUrl())));
