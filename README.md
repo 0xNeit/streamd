@@ -6625,6 +6625,26 @@ sqlite3 dex.db 'SELECT protocol, count(*) FROM streamd_swaps GROUP BY protocol'
   swaps or sales. `--from-version`, `--poll-interval`, `--postgres` and the exit codes are as
   for events.
 
+`--tables <address>::<module>` writes a module's events into typed tables, one per event struct
+with a column per field, through [`storeTables`](#typed-event-tables). It reads the ABIs from the
+node first, so there is no generated file to keep:
+
+```sh
+streamd store --db fees.db --tables 0x1::transaction_fee
+sqlite3 fees.db 'SELECT version, total_charge_gas_units FROM transaction_fee_fee_statement LIMIT 5'
+```
+
+- Repeat it for more modules, or give a bare `<address>` for every module there. Tables and
+  columns are the ones [`codegen --sql`](#generate-event-types) writes for the same targets, so
+  adding a target can rename a table when two of them share a name.
+- It works with `--db`, `--postgres` and `--chain sui`, and with `--sender`, `--function` and
+  `--where`. `--decode`, event types, the descriptor flags and `--records` are refused.
+- The cursor is saved under `tables:` and `--name`, or by default the network, targets and filter.
+- Only `#[event]` structs get a table, not legacy handle events. A module that cannot be read, or
+  targets with no event struct, exit 1 before the database is opened.
+- The ABIs are read once, at the start: restart it after an upgrade that adds an event.
+- `store stats` and `store prune` leave these tables alone.
+
 `--postgres <url>` writes to a Postgres database instead, through
 [`@streamd/store-postgres`](#store-events-in-postgres), with the same cursor names, resume,
 filter and decode flags, and `--chain sui`. Give exactly one of `--db` and `--postgres`.
