@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+dist/
+vendor/
+# setup.sh packs new tarballs each time, so a lockfile's integrity hashes would not hold
+package-lock.json
+expo-env.d.ts
+/ios
+/android
