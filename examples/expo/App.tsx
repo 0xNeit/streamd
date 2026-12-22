@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
-import { AppState, FlatList, SafeAreaView, StyleSheet, Text } from "react-native";
+import { AppState, FlatList, StyleSheet, Text, View } from "react-native";
 import { Aptos, AptosConfig, Network } from "@aptos-labs/ts-sdk";
 import { AptosClient, sendOnce } from "@streamd/aptos";
 import { StreamdProvider, useEvents, useLogs } from "@streamd/react";
 
-const FEE = { kind: "module", eventType: "0x1::transaction_fee::FeeStatement" } as const;
+// A handle has its own endpoint. A module event is found by downloading every transaction,
+// which is about 2 MB per hundred on mainnet and falls behind the head.
+const BLOCKS = {
+  kind: "handle",
+  accountAddress: "0x1",
+  eventHandleStruct: "0x1::block::BlockResource",
+  fieldName: "new_block_events",
+} as const;
 
 const client = new AptosClient({
   // Metro resolves the SDK's browser client, which hides a 429's status; sendOnce keeps it
@@ -14,8 +21,14 @@ const client = new AptosClient({
 });
 
 function Feed() {
-  const { data, error: queryError, loading } = useLogs(FEE, { fromVersion: -200n, limit: 3 });
-  const { events, error, status } = useEvents(FEE, { pollInterval: 3_000, batchSize: 5, maxEvents: 12 });
+  const { data, error: queryError, loading } = useLogs(BLOCKS, { fromVersion: -200n, limit: 3 });
+  const { events, error, status } = useEvents<{ height: string }>(BLOCKS, {
+    // without a start, a handle is read from its first event, which public nodes have pruned
+    fromVersion: -100n,
+    pollInterval: 3_000,
+    batchSize: 100,
+    maxEvents: 12,
+  });
   const [appState, setAppState] = useState<string>(AppState.currentState ?? "unknown");
   const newest = events.at(-1)?.version;
 
@@ -32,7 +45,7 @@ function Feed() {
   }, [newest]);
 
   return (
-    <SafeAreaView style={styles.screen}>
+    <View style={styles.screen}>
       <Text style={styles.title}>useLogs {loading ? "loading" : `${data?.length ?? 0} events`}</Text>
       {data?.map((event) => (
         <Text key={`${event.version}:${event.eventIndex}`} style={styles.row}>
@@ -48,11 +61,11 @@ function Feed() {
         keyExtractor={(event) => `${event.version}:${event.eventIndex}`}
         renderItem={({ item }) => (
           <Text style={styles.row}>
-            v{String(item.version)} {item.sender?.slice(0, 10)}
+            v{String(item.version)} block {item.data.height}
           </Text>
         )}
       />
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -65,7 +78,7 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#fff", margin: 16 },
+  screen: { flex: 1, backgroundColor: "#fff", paddingHorizontal: 16, paddingTop: 64 },
   title: { fontWeight: "600", marginVertical: 8 },
   row: { fontVariant: ["tabular-nums"] },
   error: { color: "#b00020" },
