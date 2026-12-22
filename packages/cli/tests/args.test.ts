@@ -2535,3 +2535,28 @@ describe("parseCommand alert --dry-run", () => {
     expect(() => parseCommand(["alert", "--rules", "r.json", "--to", "http://h", "--to-version", "9"])).toThrow(/--to-version needs --dry-run/);
   });
 });
+
+describe("parseCommand --by-transaction", () => {
+  const OTHER = "0x1::fungible_asset::Withdraw";
+  const read = (...argv: string[]) => (parseCommand(argv) as { options: { byTransaction?: unknown; limit?: number } }).options;
+  const module = (type: string) => ({ kind: "module", eventType: [type] });
+
+  it.each([[["tail"]], [["query", "--from-version", "1"]]])("groups %j's own descriptor, and each one after --and", (command: string[]) => {
+    expect(read(...command, TYPE).byTransaction).toBeUndefined();
+    expect(read(...command, "--by-transaction", TYPE).byTransaction).toEqual([module(TYPE)]);
+    expect(read(...command, "--by-transaction", "--limit", "2", TYPE, "--and", OTHER, "--and", "--account", "0x1", "--creation-number", "2")).toMatchObject({
+      limit: 2,
+      byTransaction: [module(TYPE), module(OTHER), { kind: "handle", creationNumber: 2n }],
+    });
+  });
+
+  it("refuses what cannot work", () => {
+    expect(() => read("tail", TYPE, "--and", OTHER)).toThrow(/--and needs --by-transaction/);
+    expect(() => read("tail", "--by-transaction", TYPE, "--and")).toThrow(/tail --and needs at least one event type/);
+    expect(() => read("tail", "--by-transaction", TYPE, "--and", OTHER, "--limit", "5")).toThrow(/--limit/);
+    expect(() => read("tail", "--by-transaction", "--format", "pretty", TYPE)).toThrow(/--format pretty cannot be combined/);
+    expect(() => read("tail", "--by-transaction", "--cursor-file", "c", TYPE, "--and", OTHER)).toThrow(/--cursor-file cannot be combined with --and/);
+    expect(() => read("tail", "--by-transaction", "--chain", "sui", TYPE, "--and", "--account", "0x1", "--resource", "0x1::a::B")).toThrow(/--resource is not available with --chain sui/);
+    expect(read("tail", "--by-transaction", "--cursor-file", "c", TYPE).byTransaction).toHaveLength(1);
+  });
+});

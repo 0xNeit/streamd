@@ -15,11 +15,11 @@ export interface RecordsIO<C> {
 }
 
 /** How one command follows and reads its records; each adds its own narrowing. */
-export interface RecordSource<T> {
-  follow(callback: (record: StreamdEvent<T>) => Promise<void>, options: SubscriptionOptions): Subscription;
-  range(filter: EventFilter): AsyncIterable<StreamdEvent<T>>;
+export interface RecordSource<R> {
+  follow(callback: (record: R) => Promise<void>, options: SubscriptionOptions): Subscription;
+  range(filter: EventFilter): AsyncIterable<R>;
   /** Names what a record broke, which ends the command with exit code 1 once it is printed. */
-  breaking?(record: StreamdEvent<T>): string | undefined;
+  breaking?(record: R): string | undefined;
 }
 
 const RETRIES = 5;
@@ -31,7 +31,14 @@ const RETRIES = 5;
  * file fails, or when a printed record is `breaking` (followed: at once; over
  * a range: once the range is printed).
  */
-export function runRecords<T>(options: RecordWalkOptions, source: RecordSource<T>, io: RecordsIO<unknown>): Promise<number> {
+export function runRecords<T>(options: RecordWalkOptions, source: RecordSource<StreamdEvent<T>>, io: RecordsIO<unknown>): Promise<number> {
+  return runWalk(options, { ...source, format: formatEvent }, io);
+}
+
+type Printed<R> = RecordSource<R> & { format(record: R): string };
+
+/** `runRecords` over records of any shape, each printed as `format` writes it. */
+export function runWalk<R>(options: RecordWalkOptions, source: Printed<R>, io: RecordsIO<unknown>): Promise<number> {
   return options.toVersion === undefined ? follow(options, source, io) : range(options, options.toVersion, source, io);
 }
 
@@ -49,7 +56,7 @@ function start({ fromVersion, fromTime }: RecordWalkOptions) {
   };
 }
 
-async function range<T>(options: RecordWalkOptions, toVersion: bigint | "head", source: RecordSource<T>, io: RecordsIO<unknown>): Promise<number> {
+async function range<R>(options: RecordWalkOptions, toVersion: bigint | "head", source: Printed<R>, io: RecordsIO<unknown>): Promise<number> {
   const filter: EventFilter = {
     ...start(options),
     ...(options.limit !== undefined && { limit: options.limit }),
@@ -61,7 +68,7 @@ async function range<T>(options: RecordWalkOptions, toVersion: bigint | "head", 
   let broken = false;
   try {
     for await (const record of source.range(filter)) {
-      await io.write(`${formatEvent(record)}\n`);
+      await io.write(`${source.format(record)}\n`);
       const why = source.breaking?.(record);
       if (why !== undefined) {
         io.error(`streamd: ${why}`);
@@ -76,7 +83,7 @@ async function range<T>(options: RecordWalkOptions, toVersion: bigint | "head", 
   }
 }
 
-async function follow<T>(options: RecordWalkOptions, source: RecordSource<T>, io: RecordsIO<unknown>): Promise<number> {
+async function follow<R>(options: RecordWalkOptions, source: Printed<R>, io: RecordsIO<unknown>): Promise<number> {
   const report = (err: unknown) => io.error(`streamd: ${typeof err === "string" ? err : message(err)}`);
   const { cursorFile, pollInterval, batchSize, limit } = options;
   let saved: string | undefined;
@@ -118,10 +125,10 @@ async function follow<T>(options: RecordWalkOptions, source: RecordSource<T>, io
     io.signal.addEventListener("abort", aborted);
     let printed = 0;
     // The poller awaits each handler, so awaiting the write holds back the next poll.
-    const print = async (record: StreamdEvent<T>) => {
+    const print = async (record: R) => {
       if (done) return;
       try {
-        await io.write(`${formatEvent(record)}\n`);
+        await io.write(`${source.format(record)}\n`);
       } catch (err) {
         if (!io.signal.aborted) report(err);
         return finish(io.signal.aborted ? 0 : 1);

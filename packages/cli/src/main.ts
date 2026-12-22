@@ -74,6 +74,7 @@ import { runHandles } from "./handles.js";
 import { runInspect } from "./inspect.js";
 import { runMonitor, serveMetrics } from "./monitor.js";
 import { runName } from "./name.js";
+import { runGrouped } from "./group.js";
 import { runQuery } from "./query.js";
 import { runRecord, writeAtomically } from "./record.js";
 import { runActivity, runProvenance, runSales, runSwaps, runUpgrades } from "./records.js";
@@ -284,12 +285,14 @@ async function tail(options: TailOptions): Promise<number> {
   const { client, controller } = await setup(options);
   const out = stdout(controller);
   try {
-    const code = await runTail(options, {
+    const io = {
       client,
       write: out.write,
-      error: (message) => process.stderr.write(`${message}\n`),
+      error: (message: string) => void process.stderr.write(`${message}\n`),
       signal: controller.signal,
-    });
+    };
+    const { byTransaction } = options;
+    const code = await (byTransaction === undefined ? runTail(options, io) : runGrouped({ ...options, byTransaction }, io));
     return out.exitCode(code);
   } finally {
     client.destroy();
@@ -317,12 +320,14 @@ async function query(options: QueryOptions, cache?: PageCache): Promise<number> 
   const { client, controller } = await setup(options, cache);
   const out = stdout(controller);
   try {
-    const code = await runQuery(options, {
+    const io = {
       client,
       write: out.write,
-      error: (message) => process.stderr.write(`${message}\n`),
+      error: (message: string) => void process.stderr.write(`${message}\n`),
       signal: controller.signal,
-    });
+    };
+    const { byTransaction } = options;
+    const code = await (byTransaction === undefined ? runQuery(options, io) : runGrouped({ ...options, byTransaction }, io));
     return out.exitCode(code);
   } finally {
     client.destroy();
