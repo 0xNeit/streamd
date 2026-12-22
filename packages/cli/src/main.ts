@@ -58,6 +58,7 @@ import { runCodegenWatch } from "./codegen-watch.js";
 import { SUI_DIALECT, suiCodegen } from "./sui-abi.js";
 import { loadSui } from "./sui.js";
 import { generateEventTypes } from "@streamd/codegen";
+import { MemoryAdapter, StreamdClient } from "@streamd/core";
 import type { GenerateOptions, ModuleRef } from "@streamd/codegen";
 import type { SuiNetworkPreset } from "@streamd/sui";
 import { startLocalnet } from "@streamd/testing";
@@ -102,11 +103,16 @@ function parse(argv: string[]): ParsedCommand | undefined {
 }
 
 /** The endpoint's chain, a client over it, and a signal that the first SIGINT or a SIGTERM aborts. */
-async function setup(endpoint: Endpoint, cache?: PageCache, counts = stats) {
+/** Aborts on SIGTERM or the first SIGINT, to stop cleanly; a second SIGINT means stop now. */
+function interruptible(): AbortController {
   const controller = new AbortController();
-  // The first SIGINT stops cleanly; a second one means stop now.
   process.on("SIGINT", () => (controller.signal.aborted ? process.exit(130) : controller.abort()));
   process.once("SIGTERM", () => controller.abort());
+  return controller;
+}
+
+async function setup(endpoint: Endpoint, cache?: PageCache, counts = stats) {
+  const controller = interruptible();
   const chain = await chainFor(endpoint, cache, counts);
   return { chain, client: chain.client(), controller };
 }
@@ -152,7 +158,27 @@ async function alert(options: AlertOptions): Promise<number> {
   }
 }
 
+/** `serve --from-file`: a gateway over saved `tail` output, with no node. */
+async function serveFile(options: ServeOptions, path: string): Promise<number> {
+  const error = (text: string) => void process.stderr.write(`${text}\n`);
+  let adapter: MemoryAdapter;
+  try {
+    adapter = MemoryAdapter.fromJsonLines(readFileSync(path, "utf8"));
+  } catch (err) {
+    error(`streamd: cannot serve ${path}: ${message(err)}`);
+    return 1;
+  }
+  const controller = interruptible();
+  const client = new StreamdClient({ adapter });
+  try {
+    return await runServe(options, { client, adapter, error, signal: controller.signal });
+  } finally {
+    client.destroy();
+  }
+}
+
 async function serve(options: ServeOptions): Promise<number> {
+  if (options.fromFile !== undefined) return serveFile(options, options.fromFile);
   // Always counted, for /metrics; the --stats counts when given, so both report the same calls.
   const counts = stats ?? new RequestStats();
   const { chain, client, controller } = await setup(options, undefined, counts);

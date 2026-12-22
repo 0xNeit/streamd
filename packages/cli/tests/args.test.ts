@@ -2290,6 +2290,18 @@ describe("parseCommand serve", () => {
     [["serve", "--webhooks", "w.json", "--batch-size", "0"], /--batch-size must be an integer/],
   ])("rejects %j", (argv, message) => rejects(argv, message));
 
+  it("takes a file in place of a node", () => {
+    expect(serve("--from-file", "e.jsonl", "--listen", "9000", "--max-topics", "2")).toMatchObject({ fromFile: "e.jsonl", maxTopics: 2, listen: { port: 9000 } });
+  });
+
+  it.each([
+    [["--from-file", ""], /--from-file must not be empty/],
+    ...["--chain=sui", "--network=testnet", "--node-url=http://a", "--archive=default", "--api-key=k", "--stats"].map(
+      (flag) => [["--from-file", "e.jsonl", flag], new RegExp(`${flag.split("=")[0]} cannot be combined with --from-file`)] as [string[], RegExp],
+    ),
+    [["--from-file", "e.jsonl", "--webhooks", "w.json"], /--webhooks cannot be combined with --from-file/],
+  ] as [string[], RegExp][])("rejects serve %j", (argv, pattern) => rejects(["serve", ...argv], pattern));
+
   it("takes the webhook file and its delivery options", () => {
     expect(serve("--webhooks", "w.json").webhooks).toEqual({ file: "w.json" });
     expect(
