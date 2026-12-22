@@ -5151,6 +5151,34 @@ streamd query --from-time 10s --limit 3 0x1::fungible_asset::Deposit \
 - **Recordings.** Under `--replay`, a view must be in the recording. `--chain sui` is refused, since
   Sui runs no view at a past version. With `tail --format pretty` the state follows the payload.
 
+### Print whole transactions
+
+`--by-transaction` on `tail` and `query` prints one JSON line per transaction, holding all of its
+matching events, through [`onTransaction`](#group-by-transaction) and `getTransactions`.
+`--and` merges another descriptor, so one line can hold both sides of a transfer:
+
+```sh
+streamd query --by-transaction --from-time 10s --limit 5 \
+  0x1::fungible_asset::Withdraw --and 0x1::fungible_asset::Deposit
+# a wallet's own transactions beside every change to one resource
+streamd tail --by-transaction --account 0x9f... --and --account 0x9f... --resource 0x1::account::Account
+```
+
+```json
+{"version":"7984000012","transactionHash":"0x5c...","sender":"0x9f...","timestamp":"1763130000000000","entryFunction":{...},"events":[{"type":"0x1::fungible_asset::Withdraw",...},{"type":"0x1::fungible_asset::Deposit",...}]}
+```
+
+- **Each event** has the fields a `tail` line has.
+- **After `--and`** come event types or descriptor flags only (`--account`, `--handle`, `--field`,
+  `--creation-number`, `--resource`), so put every other option before the first `--and`.
+- **Filters** and `--decode`, `--with-names` and `--view` apply to each event first; a transaction
+  with no match prints nothing. `--limit` counts transactions.
+- **`--cursor-file`** works on `tail` with one descriptor, and is refused with `--and`, since merged
+  walks have no single position. The position saved moves a page at a time, so a restart can reprint
+  transactions, and a run ended by `--limit` reprints from the start of its last page. A file saved
+  by a plain `tail` is refused with exit `1`.
+- `query` holds the range's transactions in memory before printing. `--format pretty` is refused.
+
 ### Forward events to a webhook
 
 `streamd forward` follows the same descriptors as `tail` and POSTs each batch of matching
