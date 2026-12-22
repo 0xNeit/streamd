@@ -2461,3 +2461,29 @@ describe("parseCommand forward --replay-speed", () => {
     expect(() => forward(...range, "--replay-speed", "2", "--account", "0x1", "--handle", "0x1::block::BlockResource", "--field", "new_block_events")).toThrow(/carry no time/);
   });
 });
+
+describe("parseCommand --with-names", () => {
+  const range = ["--from-version", "1"];
+  const calls: Record<string, string[]> = {
+    tail: [TYPE],
+    query: [...range, TYPE],
+    watch: ["0x1"],
+    transfers: [],
+  };
+  const parse = (command: string, ...extra: string[]) => (parseCommand([command, "--with-names", ...extra, ...calls[command]!]) as { options: { withNames?: true } }).options;
+
+  it.each(Object.keys(calls))("is taken by %s on Aptos mainnet and Sui, and off by default", (command) => {
+    expect(parse(command).withNames).toBe(true);
+    expect((parseCommand([command, ...calls[command]!]) as { options: { withNames?: true } }).options.withNames).toBeUndefined();
+    if (command !== "tail" && command !== "query") expect(parse(command, "--chain", "sui").withNames).toBe(true);
+  });
+
+  it.each(Object.keys(calls))("is refused by %s on a network with no names", (command) => {
+    expect(() => parse(command, "--network", "testnet")).toThrow(/--with-names needs Aptos names, which --network testnet does not serve/);
+  });
+
+  it("is refused with --replay, and by commands that print no sender name", () => {
+    expect(() => parse("query", "--replay", "r.json")).toThrow(/--with-names cannot be combined with --replay/);
+    expect(() => parseCommand(["forward", "--to", "http://h", "--with-names", TYPE])).toThrow();
+  });
+});

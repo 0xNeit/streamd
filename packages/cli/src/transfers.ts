@@ -13,11 +13,12 @@ export type TransfersIO = RecordsIO<
  * code, as `runRecords` does.
  */
 export function runTransfers(options: TransfersOptions, io: TransfersIO): Promise<number> {
-  const { asset, account, withAssetInfo } = options;
+  const { asset, account, withAssetInfo, withNames } = options;
   const narrowing = {
     ...(asset !== undefined && { asset }),
     ...(account !== undefined && { account }),
     ...(withAssetInfo && { withAssetInfo }),
+    ...(withNames && { withNames }),
   };
   const { client } = io;
   return runRecords(options, {

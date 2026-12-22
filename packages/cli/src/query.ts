@@ -30,6 +30,7 @@ export async function runQuery(options: QueryOptions, io: QueryIO): Promise<numb
     signal: io.signal,
     ...(limit !== undefined && { limit }),
     ...(decode !== undefined && { decode }),
+    ...(options.withNames && { withNames: true }),
     ...(narrow !== undefined && { where: filterPredicate(narrow) }),
   };
   try {

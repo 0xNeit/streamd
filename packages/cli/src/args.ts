@@ -41,7 +41,12 @@ export interface SourceOptions extends Endpoint {
   decode?: string[];
 }
 
-export interface TailOptions extends SourceOptions {
+/** `--with-names`: adds each sender's primary name; never set where the chain serves none, or with `replay`. */
+interface NameLookup {
+  withNames?: true;
+}
+
+export interface TailOptions extends SourceOptions, NameLookup {
   limit?: number;
   cursorFile?: string;
   format?: "json" | "pretty";
@@ -171,7 +176,7 @@ export interface ExplainCommandOptions extends Endpoint {
   timeout?: number;
 }
 
-export interface QueryOptions extends Endpoint {
+export interface QueryOptions extends Endpoint, NameLookup {
   descriptor: EventDescriptor;
   /** Exactly one of `fromVersion` and `fromTime` is set. */
   fromVersion?: bigint;
@@ -201,7 +206,7 @@ export interface RecordWalkOptions extends Endpoint {
 }
 
 /** Bounded through `iterateTransfers` or `getTransfers`; followed through `transfers`. */
-export interface TransfersOptions extends RecordWalkOptions {
+export interface TransfersOptions extends RecordWalkOptions, NameLookup {
   /** An asset as the chain's client takes it; validated there. */
   asset?: string;
   /** An address or name; validated and resolved by the chain's client. */
@@ -309,7 +314,7 @@ export interface BalancesCommandOptions extends Endpoint {
 }
 
 /** Several `account` walks through `watch`; each address is in long form. */
-export interface WatchCommandOptions extends Endpoint {
+export interface WatchCommandOptions extends Endpoint, NameLookup {
   /** Non-empty. */
   addresses: string[];
   fromVersion?: bigint;
@@ -529,9 +534,11 @@ const SOURCE_OPTIONS = {
   help: { type: "boolean", short: "h" },
 } as const;
 
+const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
 
 const TAIL_OPTIONS = {
+  ...WITH_NAMES,
   replay: { type: "string" },
   ...SOURCE_OPTIONS,
   ...FROM_TIME,
@@ -676,6 +683,7 @@ const RECORD_OPTIONS = {
 } as const;
 
 const QUERY_OPTIONS = {
+  ...WITH_NAMES,
   replay: { type: "string" },
   ...FROM_TIME,
   ...FILTER_OPTIONS,
@@ -702,6 +710,7 @@ const WALK_OPTIONS = {
 } as const;
 
 const TRANSFERS_OPTIONS = {
+  ...WITH_NAMES,
   replay: { type: "string" },
   ...READ_OPTIONS,
   ...WALK_OPTIONS,
@@ -805,6 +814,7 @@ const BALANCES_OPTIONS = {
 } as const;
 
 const WATCH_OPTIONS = {
+  ...WITH_NAMES,
   ...READ_OPTIONS,
   ...FILTER_OPTIONS,
   ...FROM_TIME,
@@ -1036,6 +1046,8 @@ Options:
                          balances: an asset to follow, repeatable (default: APT, or SUI)
                          swaps: only swaps with this asset on either side; trace: only
                          transfers of this asset
+  --with-names           tail, query, watch, transfers: add the sender's primary name as senderName
+                         (Aptos mainnet, or --chain sui)
   --with-asset-info      transfers, activity: add each asset's symbol and decimals
   --protocol <name>      swaps: only this DEX, repeatable: hyperion, thala-clamm, thala-v2,
                          cellana, tapp, liquidswap, pancakeswap or thala-v1
@@ -1555,6 +1567,7 @@ function parseTail(args: string[]): ParsedCommand {
     options.format = values.format;
   }
   withReplay(options, values);
+  withNames(options, values);
   return { command: "tail", options };
 }
 
@@ -1705,6 +1718,16 @@ function withReplay(options: Endpoint & { cache?: string }, values: { replay?: s
   const clash = values["node-url"] !== undefined ? "node-url" : values.archive !== undefined ? "archive" : options.cache !== undefined ? "cache" : values.stats ? "stats" : undefined;
   if (clash !== undefined) throw new UsageError(`--${clash} cannot be combined with --replay, which answers every read from the file`);
   options.replay = file;
+}
+
+/** `--with-names`, after `withReplay`, refused where a lookup could only fail. */
+function withNames(options: Endpoint & NameLookup, values: { "with-names"?: boolean }): void {
+  if (!values["with-names"]) return;
+  if (options.replay !== undefined) throw new UsageError("--with-names cannot be combined with --replay: a recording holds no names");
+  if (options.chain !== "sui" && options.network !== "mainnet") {
+    throw new UsageError(`--with-names needs Aptos names, which --network ${options.network} does not serve`);
+  }
+  options.withNames = true;
 }
 
 function withCache(options: { cache?: string }, cache: string | undefined, sui: boolean): void {
@@ -2061,6 +2084,7 @@ function parseQuery(args: string[]): ParsedCommand {
   if (limit !== undefined) options.limit = limit;
   withCache(options, values.cache, sui);
   withReplay(options, values);
+  withNames(options, values);
   return { command: "query", options: withFilter(options, values) };
 }
 
@@ -2106,6 +2130,7 @@ function parseWatch(args: string[]): ParsedCommand {
   if (limit !== undefined) options.limit = limit;
   if (values["cursor-file"] === "") throw new UsageError("--cursor-file must not be empty");
   if (values["cursor-file"] !== undefined) options.cursorFile = values["cursor-file"];
+  withNames(options, values);
   return { command: "watch", options: withFilter(options, values) };
 }
 
@@ -2232,6 +2257,7 @@ function parseTransfers(args: string[]): ParsedCommand {
   if (values.account !== undefined) options.account = values.account;
   if (values["with-asset-info"]) options.withAssetInfo = true;
   withReplay(options, values);
+  withNames(options, values);
   return { command: "transfers", options };
 }
 
