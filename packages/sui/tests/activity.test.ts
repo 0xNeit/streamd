@@ -83,5 +83,8 @@ describe("SuiClient activity", () => {
     expect(seen).toEqual([1n, 3n, 7n]);
     expect(() => sui.activity("0xzz", () => {})).toThrow();
     await expect(sui.getActivity("0xzz")).rejects.toThrow();
+    // The React hook's options are the Aptos client's, so this can arrive from typed code.
+    await expect(sui.getActivity(ALICE, { withValue: true } as object)).rejects.toThrow(/withValue is not served/);
+    expect(() => sui.activity(ALICE, () => {}, { withValue: true } as object)).toThrow(/withValue is not served/);
   });
 });

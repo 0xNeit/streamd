@@ -179,7 +179,7 @@ export class SuiClient extends StreamdClient {
    */
   activity(address: string, callback: EventCallback<SuiActivity>, options: SuiActivityListenerOptions = {}): Subscription {
     const { withAssetInfo, ...rest } = options;
-    const source = this.activityOf(address, withAssetInfo, rest.withNames);
+    const source = this.activityOf(address, withAssetInfo, rest);
     return this.subscribe(activityDescriptor(address), callback as EventCallback, rest, undefined, rest.id, () => source);
   }
 
@@ -189,13 +189,15 @@ export class SuiClient extends StreamdClient {
    */
   async getActivity(address: string, filter: SuiActivityFilter = {}): Promise<StreamdEvent<SuiActivity>[]> {
     const { withAssetInfo, ...rest } = filter;
-    const source = this.activityOf(address, withAssetInfo, rest.withNames);
+    const source = this.activityOf(address, withAssetInfo, rest);
     return new EventQuery(source, this.limiter, this.names).getEvents<SuiActivity>(activityDescriptor(address), rest);
   }
 
-  /** The source an activity call reads, refusing a bad address or `withNames` at the call. */
-  private activityOf(address: string, withAssetInfo: boolean | undefined, withNames: unknown): EventAdapter {
-    const ttl = this.names.ttl(withNames);
+  /** The source an activity call reads, refusing a bad address, `withNames` or `withValue` at the call. */
+  private activityOf(address: string, withAssetInfo: boolean | undefined, options: { withNames?: unknown; withValue?: unknown }): EventAdapter {
+    // The React hook takes either chain's client, so the type alone does not rule it out.
+    if (options.withValue) throw new StreamdError("withValue is not served on this chain: its client prices no assets");
+    const ttl = this.names.ttl(options.withNames);
     const name = ttl === undefined ? undefined : (a: string) => this.names.nameWithinSlot(a, ttl);
     return activitySource(this.ledger, accountOf(this.sui, address), withAssetInfo, this.requestTimeout, name);
   }
