@@ -1,5 +1,6 @@
 export { StreamdProvider, useStreamdClient } from "./context.js";
 export { StreamdDevtools } from "./devtools.js";
+export { requestLog } from "./request-log.js";
 export { useActivity } from "./use-activity.js";
 export { useBalances } from "./use-balances.js";
 export { useEventPages } from "./use-event-pages.js";
@@ -21,6 +22,7 @@ export { useWatch } from "./use-watch.js";
 
 export type { StreamdProviderProps } from "./context.js";
 export type { StreamdDevtoolsProps } from "./devtools.js";
+export type { RequestLog, RequestLogEntry } from "./request-log.js";
 export type { ActivityClient, UseActivityOptions } from "./use-activity.js";
 export type { BalancesClient, UseBalancesOptions, UseBalancesResult, UseBalancesStatus } from "./use-balances.js";
 export type { UseEventPagesOptions, UseEventPagesResult } from "./use-event-pages.js";
