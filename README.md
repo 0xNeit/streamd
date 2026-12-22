@@ -5121,6 +5121,36 @@ fails ends `query` with exit `1`; a followed command retries the page.
 It needs a chain with names: Aptos mainnet, or `--chain sui`. Other Aptos networks are refused
 with exit `2`, and so is `--replay`, since a recording holds no names.
 
+### Run a view at each event
+
+`--view` on `tail`, `query`, `watch` and `transfers` runs a view function at each printed event's
+own version, and adds what it returned to the line as `state`, a JSON array with one entry per
+return value (the [`withState`](#state-at-the-events-version) option):
+
+```sh
+# each deposit with its store's balance just after it
+streamd query --from-time 10s --limit 3 0x1::fungible_asset::Deposit \
+  --view 0x1::fungible_asset::balance --type-arg 0x1::fungible_asset::FungibleStore --arg field:store
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--view <address>::<module>::<function>` | the view function |
+| `--type-arg <type>` | a type argument, repeatable in order |
+| `--arg field:<path>` | the value at a dotted path in the event's `data`, such as `field:legs.0.amount` |
+| `--arg sender` | the address that signed the event's transaction |
+| `--arg <type>:<value>` | a literal: `address:0x1`, `bool:true`, `u8:5` up to `u256:5`, `string:text` or `hex:0x00ff` |
+
+- **Cost.** One request per printed event, after the filter flags, so narrow a busy type first.
+- **Missing values.** An event without the field or sender an argument names ends `query` with
+  exit `1`; a followed command reports it and skips the event.
+- **Failing views.** A view that aborts ends `query` with exit `1` too. A followed command retries
+  the page, and stops once its error budget is spent.
+- **Pruned versions.** The node must still hold the state at the event's version; `--archive`
+  answers older ones.
+- **Recordings.** Under `--replay`, a view must be in the recording. `--chain sui` is refused, since
+  Sui runs no view at a past version. With `tail --format pretty` the state follows the payload.
+
 ### Forward events to a webhook
 
 `streamd forward` follows the same descriptors as `tail` and POSTs each batch of matching
