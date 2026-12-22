@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Aptos, AptosConfig, Network } from "@aptos-labs/ts-sdk";
 import { AptosClient } from "@streamd/aptos";
-import { MemoryAdapter, StreamdClient, parseAlert, parseEvent, serializeAlert, verifyWebhook } from "@streamd/core";
+import { MemoryAdapter, StreamdClient, parseAlert, parseEvent, serializeAlert, verifyWebhook, StreamdError, StreamdNetworkError } from "@streamd/core";
 import type { EventAdapter, StreamdEvent } from "@streamd/core";
 import { advance, alertBody, runAlert, runBacktest } from "../src/alert.js";
 import type { AlertIO, BacktestClient, BacktestIO } from "../src/alert.js";
@@ -683,8 +683,22 @@ describe("runBacktest", () => {
     const { errors } = await backtest(new StreamdClient({ adapter }), list, {}, undefined, head);
     expect(errors).toEqual([summary("a", 2, 0), summary("b", 2, 0)]);
     expect(reads).toBe(1);
-    const failed = await backtest(new StreamdClient({ adapter }), list, {}, undefined, async () => Promise.reject(new Error("down")));
-    expect([failed.code, failed.errors]).toEqual([1, ["streamd: cannot read the head version: down"]]);
+    const failed = await backtest(new StreamdClient({ adapter }), list, {}, undefined, async () => Promise.reject(new StreamdError("refused")));
+    expect([failed.code, failed.errors]).toEqual([1, ["streamd: cannot read the head version: refused"]]);
+  });
+
+  it("retries the head read, and an interrupt ends one that hangs", async () => {
+    const client = new StreamdClient({ adapter: new MemoryAdapter([ev(1, T0)]) });
+    let calls = 0;
+    const flaky = async () => {
+      if (++calls === 1) throw new StreamdNetworkError("limited", 429);
+      return 1n;
+    };
+    expect((await backtest(client, rules(rule("a", { count: 9 })), {}, undefined, flaky)).errors).toEqual([summary("a", 1, 0)]);
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 5);
+    const hung = await backtest(client, rules(rule("a", { count: 9 })), {}, stop.signal, () => new Promise(() => {}));
+    expect([hung.code, hung.errors]).toEqual([0, []]);
   });
 
   it("reads only the range, and applies where before counting", async () => {

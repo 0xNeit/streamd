@@ -1,4 +1,4 @@
-import { count, serializeAlert, sum } from "@streamd/core";
+import { count, serializeAlert, sum, withRetries } from "@streamd/core";
 import type { AptosClient, SaleMarketplace, SwapProtocol } from "@streamd/aptos";
 import type { AlertPayload, EventDescriptor, EventFilter, Fold, StreamdClient, StreamdEvent, Subscription, SubscriptionOptions } from "@streamd/core";
 import type { AlertRule, AlertSource, Anomaly } from "./alert-rules.js";
@@ -486,7 +486,7 @@ export async function runBacktest(options: BacktestOptions, rules: readonly Aler
   let toVersion: bigint;
   try {
     // Once, so every rule covers the same range and later ones reuse its pages. A record rule names no descriptor.
-    toVersion = options.toVersion === "head" ? await io.headVersion(rules[0]?.descriptor ?? ANY_DESCRIPTOR) : options.toVersion;
+    toVersion = options.toVersion === "head" ? await withRetries(() => io.headVersion(rules[0]?.descriptor ?? ANY_DESCRIPTOR), RETRIES, io.signal) : options.toVersion;
   } catch (err) {
     if (io.signal.aborted) return 0;
     io.error(`streamd: cannot read the head version: ${message(err)}`);

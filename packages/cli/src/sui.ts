@@ -13,7 +13,7 @@ export async function loadSui(): Promise<[typeof import("@mysten/sui/grpc"), typ
   try {
     return await Promise.all([import("@mysten/sui/grpc"), import("@streamd/sui")]);
   } catch (err) {
-    if (isMissingModule(err)) throw new StreamdError("--chain sui needs @mysten/sui installed", err);
+    if (isMissingModule(err)) throw new StreamdError("--chain sui needs @streamd/sui and @mysten/sui installed", err);
     throw err;
   }
 }
