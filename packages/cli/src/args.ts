@@ -48,12 +48,17 @@ interface NameLookup {
   withNames?: true;
 }
 
+/** `--by-transaction`: every descriptor to group, the command's own first and one per `--and`. */
+interface Grouping {
+  byTransaction?: readonly EventDescriptor[];
+}
+
 /** `--view`; Aptos only. */
 interface ViewRead {
   view?: CliView;
 }
 
-export interface TailOptions extends SourceOptions, NameLookup, ViewRead {
+export interface TailOptions extends SourceOptions, NameLookup, ViewRead, Grouping {
   limit?: number;
   cursorFile?: string;
   format?: "json" | "pretty";
@@ -192,7 +197,7 @@ export interface ExplainCommandOptions extends Endpoint {
   timeout?: number;
 }
 
-export interface QueryOptions extends Endpoint, NameLookup, ViewRead {
+export interface QueryOptions extends Endpoint, NameLookup, ViewRead, Grouping {
   descriptor: EventDescriptor;
   /** Exactly one of `fromVersion` and `fromTime` is set. */
   fromVersion?: bigint;
@@ -551,10 +556,12 @@ const SOURCE_OPTIONS = {
   help: { type: "boolean", short: "h" },
 } as const;
 
+const GROUP_OPTIONS = { "by-transaction": { type: "boolean" } } as const;
 const WITH_NAMES = { "with-names": { type: "boolean" } } as const;
 const FROM_TIME = { "from-time": { type: "string" } } as const;
 
 const TAIL_OPTIONS = {
+  ...GROUP_OPTIONS,
   ...VIEW_OPTIONS,
   ...WITH_NAMES,
   replay: { type: "string" },
@@ -703,6 +710,7 @@ const RECORD_OPTIONS = {
 } as const;
 
 const QUERY_OPTIONS = {
+  ...GROUP_OPTIONS,
   ...VIEW_OPTIONS,
   ...WITH_NAMES,
   replay: { type: "string" },
@@ -1071,6 +1079,9 @@ Options:
                          balances: an asset to follow, repeatable (default: APT, or SUI)
                          swaps: only swaps with this asset on either side; trace: only
                          transfers of this asset
+  --by-transaction       tail, query: one line per transaction, with all its matching events
+  --and <descriptor>     with --by-transaction: merge another descriptor, written as event types
+                         or descriptor flags after every other option; repeatable
   --view <addr::mod::fn> tail, query, watch, transfers: run a view function at each event's version
                          and add what it returns as state (Aptos only)
   --arg <arg>            with --view, repeatable in order: field:<path> from the event's data,
@@ -1582,9 +1593,33 @@ function source(command: string, values: SourceFlags, positionals: string[]): So
   return withFilter(options, values);
 }
 
+/** The arguments before the first `--and`, and each descriptor's after it. */
+function splitDescriptors(args: string[]): [string[], ...string[][]] {
+  const parts: [string[], ...string[][]] = [[]];
+  for (const arg of args) {
+    if (arg === "--and") parts.push([]);
+    else parts[parts.length - 1]!.push(arg);
+  }
+  return parts;
+}
+
+function withGrouping(command: string, options: Grouping & { descriptor: EventDescriptor; chain?: "sui" }, on: boolean | undefined, more: string[][]): void {
+  if (!on) {
+    if (more.length > 0) throw new UsageError("--and needs --by-transaction, which merges its descriptors");
+    return;
+  }
+  const others = more.map((args) => {
+    // Only descriptor flags are read here, so any other one is refused by name rather than ignored.
+    const { values, positionals } = wrap(() => parseArgs({ args, options: DESCRIPTOR_OPTIONS, allowPositionals: true, strict: true }));
+    return descriptor(`${command} --and`, values, positionals, options.chain === "sui");
+  });
+  options.byTransaction = [options.descriptor, ...others];
+}
+
 function parseTail(args: string[]): ParsedCommand {
+  const [own, ...more] = splitDescriptors(args);
   const { values, positionals } = wrap(() =>
-    parseArgs({ args, options: TAIL_OPTIONS, allowPositionals: true, strict: true }),
+    parseArgs({ args: own, options: TAIL_OPTIONS, allowPositionals: true, strict: true }),
   );
   if (values.help) return { command: "help" };
   const options: TailOptions = source("tail", values, positionals);
@@ -1601,6 +1636,13 @@ function parseTail(args: string[]): ParsedCommand {
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
+  withGrouping("tail", options, values["by-transaction"], more);
+  if (options.byTransaction !== undefined) {
+    if (options.format === "pretty") throw new UsageError("--format pretty cannot be combined with --by-transaction");
+    if (options.byTransaction.length > 1 && options.cursorFile !== undefined) {
+      throw new UsageError("--cursor-file cannot be combined with --and: merged descriptors have no single position");
+    }
+  }
   return { command: "tail", options };
 }
 
@@ -2120,8 +2162,9 @@ function parseServe(args: string[]): ParsedCommand {
 }
 
 function parseQuery(args: string[]): ParsedCommand {
+  const [own, ...more] = splitDescriptors(args);
   const { values, positionals } = wrap(() =>
-    parseArgs({ args, options: QUERY_OPTIONS, allowPositionals: true, strict: true }),
+    parseArgs({ args: own, options: QUERY_OPTIONS, allowPositionals: true, strict: true }),
   );
   if (values.help) return { command: "help" };
   const fromVersion = version(values["from-version"]);
@@ -2151,6 +2194,7 @@ function parseQuery(args: string[]): ParsedCommand {
   withReplay(options, values);
   withNames(options, values);
   withView(options, values);
+  withGrouping("query", options, values["by-transaction"], more);
   return { command: "query", options: withFilter(options, values) };
 }
 

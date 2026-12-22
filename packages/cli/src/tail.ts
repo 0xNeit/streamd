@@ -15,7 +15,8 @@ export interface TailIO {
   signal?: AbortSignal;
 }
 
-const TAIL_CURSOR_PREFIX = "streamd-tail:";
+/** Marks a position inside a page, which only an ungrouped `tail` can resume. */
+export const TAIL_CURSOR_PREFIX = "streamd-tail:";
 
 interface TailCheckpoint {
   version: bigint;
