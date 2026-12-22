@@ -1,14 +1,15 @@
 import { count, serializeAlert, sum } from "@streamd/core";
 import type { AptosClient, SaleMarketplace, SwapProtocol } from "@streamd/aptos";
-import type { AlertPayload, Fold, StreamdClient, StreamdEvent, Subscription, SubscriptionOptions } from "@streamd/core";
+import type { AlertPayload, EventFilter, Fold, StreamdClient, StreamdEvent, Subscription, SubscriptionOptions } from "@streamd/core";
 import type { AlertRule, AlertSource, Anomaly } from "./alert-rules.js";
 import { band, decimal, outside } from "./anomaly.js";
 import type { Band } from "./anomaly.js";
-import type { AlertOptions } from "./args.js";
+import type { AlertOptions, BacktestOptions } from "./args.js";
 import { readCursor, writeCursor } from "./cursor-file.js";
 import { filterPredicate } from "./filter.js";
 import { deliver, webhookSink } from "./forward.js";
 import { message } from "./format.js";
+import { fromArray } from "./records.js";
 
 /** Record sources need an `AptosClient`; descriptor rules need only `onBatch`. */
 export type AlertClient = Pick<StreamdClient, "onBatch"> & Partial<Pick<AptosClient, "transfers" | "swaps" | "sales">>;
@@ -220,6 +221,15 @@ export function advance(
   return { window: next, fires };
 }
 
+/** A rule's fold and, unless it is an anomaly rule, its limit. */
+function measure(rule: AlertRule): Pick<Entry, "rule" | "fold" | "limit"> {
+  const { threshold } = rule;
+  const summed = "anomaly" in threshold ? threshold.anomaly.sum : "sum" in threshold ? threshold.sum : undefined;
+  const fold = summed === undefined ? count() : sum(summed);
+  const limit = "count" in threshold ? threshold.count : "gte" in threshold ? threshold.gte : undefined;
+  return { rule, fold, limit };
+}
+
 /** Follows `source` one record at a time; the poller moves the cursor only once a page's records are all handled. */
 function followSource(
   client: AlertClient,
@@ -292,11 +302,7 @@ export function runAlert(options: AlertOptions, rules: readonly AlertRule[], io:
   try {
     raw = readState(options.cursorFile);
     for (const rule of rules) {
-      const { threshold } = rule;
-      const summed = "anomaly" in threshold ? threshold.anomaly.sum : "sum" in threshold ? threshold.sum : undefined;
-      const fold = summed === undefined ? count() : sum(summed);
-      const limit = "count" in threshold ? threshold.count : "gte" in threshold ? threshold.gte : undefined;
-      const entry: Entry = { rule, fold, limit };
+      const entry: Entry = measure(rule);
       if (Object.hasOwn(raw, rule.name)) {
         entry.confirmed = savedPosition(raw[rule.name], rule, options.cursorFile);
         if (entry.confirmed.window !== undefined) entry.window = entry.confirmed.window;
@@ -427,4 +433,93 @@ export function runAlert(options: AlertOptions, rules: readonly AlertRule[], io:
       finish(1);
     }
   });
+}
+
+/** Range reads need an `AptosClient` for record sources, as following them does. */
+export type BacktestClient = Pick<StreamdClient, "iterateEvents"> & Partial<Pick<AptosClient, "iterateTransfers" | "getSwaps" | "getSales">>;
+
+export interface BacktestIO {
+  client: BacktestClient;
+  /** Writes one output line; a returned promise is awaited, for backpressure. */
+  write(line: string): void | Promise<void>;
+  /** Reports one diagnostic message, without a trailing newline. */
+  error(message: string): void;
+  /** Aborting ends the run with exit code 0. */
+  signal: AbortSignal;
+}
+
+const RETRIES = 5;
+
+/** What `followSource` follows, over a closed range. */
+function readSource(client: BacktestClient, source: AlertSource, filter: EventFilter): AsyncIterable<StreamdEvent> {
+  if (source.kind === "transfers" && client.iterateTransfers !== undefined) {
+    const { asset, account } = source;
+    return client.iterateTransfers({ ...filter, ...(asset !== undefined && { asset }), ...(account !== undefined && { account }) });
+  }
+  if (source.kind === "swaps" && client.getSwaps !== undefined) {
+    const { protocol, asset } = source;
+    return fromArray(
+      client.getSwaps({ ...filter, ...(protocol !== undefined && { protocol: protocol as SwapProtocol[] }), ...(asset !== undefined && { asset }) }),
+    );
+  }
+  if (source.kind === "sales" && client.getSales !== undefined) {
+    const { marketplace, token } = source;
+    return fromArray(
+      client.getSales({ ...filter, ...(marketplace !== undefined && { marketplace: marketplace as SaleMarketplace[] }), ...(token !== undefined && { token }) }),
+    );
+  }
+  throw new Error(`${source.kind} needs an Aptos client`);
+}
+
+/**
+ * Prints the alerts `runAlert` would have sent over a closed range, one rule
+ * after another, and a summary per rule on stderr; sends nothing and touches
+ * no cursor file. Resolves to the exit code: 0 when every rule was read or
+ * the signal aborts, 1 when a read or write fails or an event has no
+ * timestamp.
+ */
+export async function runBacktest(options: BacktestOptions, rules: readonly AlertRule[], io: BacktestIO): Promise<number> {
+  const { fromVersion, fromTime, toVersion } = options;
+  for (const rule of rules) {
+    const entry = measure(rule);
+    const name = JSON.stringify(rule.name);
+    const filter: EventFilter = {
+      ...(fromVersion !== undefined && { fromVersion }),
+      ...(fromTime !== undefined && { fromTime }),
+      toVersion,
+      retries: RETRIES,
+      signal: io.signal,
+      ...(rule.decode !== undefined && { decode: rule.decode }),
+      ...(rule.filter !== undefined && { where: filterPredicate(rule.filter) }),
+    };
+    let window: AlertWindow | undefined;
+    let events = 0;
+    let alerts = 0;
+    try {
+      const read = rule.source === undefined ? io.client.iterateEvents(rule.descriptor!, filter) : readSource(io.client, rule.source, filter);
+      for await (const event of read) {
+        events++;
+        let next: ReturnType<typeof advance>;
+        try {
+          next = advance(entry, window, event);
+        } catch (err) {
+          if (event.timestamp === undefined) throw err;
+          io.error(`streamd: rule ${name}: ${message(err)}; skipping the event at version ${event.version}`);
+          continue;
+        }
+        window = next.window;
+        for (const fire of next.fires) {
+          await io.write(`${alertBody(rule, fire, event)}\n`);
+          alerts++;
+        }
+      }
+    } catch (err) {
+      if (io.signal.aborted) return 0;
+      io.error(`streamd: rule ${name}: ${message(err)}`);
+      return 1;
+    }
+    const baseline = "anomaly" in rule.threshold && { baselineWindows: window?.history?.length ?? 0 };
+    io.error(JSON.stringify({ backtest: { rule: rule.name, events, alerts, ...baseline } }));
+  }
+  return 0;
 }
